@@ -130,8 +130,10 @@ def ensure(
     _run([uv, "python", "install", versions["python"]], "install Python %s" % versions["python"], env)
     python = _run([uv, "python", "find", "--managed-python", versions["python"]],
                   "find Python %s" % versions["python"], env).strip().splitlines()[-1]
-    # Its own packages may be written: uv's Pythons are not marked as the
-    # system's, but say so rather than rely on it.
+    # Its own packages may be written: uv marks the Pythons it installs as
+    # externally managed (since 0.13), and this one is the job's alone.
+    # runtime.py, which installs PyTorch into it, passes the same flag
+    # (GPU-576).
     install = [uv, "pip", "install", "--python", python, "--break-system-packages"]
     if lock:
         say("installing PyTorch %s from the image's lock" % versions["torch"])

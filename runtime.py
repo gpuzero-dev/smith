@@ -484,10 +484,15 @@ def install(
         paths = [os.path.join(directory, entry["name"]) for entry in manifest["files"]]
         started = time.monotonic()
         uv = shutil.which("uv")
+        # The Python is the job environment's own, made by uv, and uv since
+        # 0.13 marks the Pythons it installs as externally managed: without
+        # the flag every new environment failed at PyTorch, before the job
+        # ran (GPU-576).
         if uv:
-            command = [uv, "pip", "install", "--python", python, "--no-deps", "--no-index", *paths]
+            command = [uv, "pip", "install", "--python", python, "--break-system-packages",
+                       "--no-deps", "--no-index", *paths]
         else:
-            command = [python, "-m", "pip", "install", "--no-deps", "--no-index", *paths]
+            command = [python, "-m", "pip", "install", "--break-system-packages", "--no-deps", "--no-index", *paths]
         subprocess.run(command, check=True)
         say("installed in %.1f s" % (time.monotonic() - started))
     finally:

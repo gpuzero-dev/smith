@@ -515,3 +515,24 @@ def test_a_backend_without_a_cache_is_nothing_to_fill(serve, builder, tmp_path, 
     assert runtime.main(["fill", "--manifest", manifest, "--builder", address]) == 0
     assert "keeps no cache" in capsys.readouterr().out
     assert index_handler.asked == []
+
+
+def test_the_set_is_installed_into_a_python_uv_marks_as_externally_managed(tmp_path, monkeypatch):
+    """uv 0.13 marks the Pythons it installs as externally managed, and the
+    job environment's Python is one: without the flag uv refused PyTorch and
+    no new environment could be made (GPU-576)."""
+    manifest = tmp_path / "lock.json"
+    manifest.write_text(json.dumps({"files": [{"name": "a-1-py3-none-any.whl"}]}), encoding="utf-8")
+    monkeypatch.setattr(runtime, "read_manifest", lambda path: {"files": [{"name": "a-1-py3-none-any.whl"}]})
+    monkeypatch.setattr(runtime, "manifest_id", lambda manifest: "set")
+    monkeypatch.setattr(runtime, "_marker", lambda python: str(tmp_path / ".smith-runtime"))
+    monkeypatch.setattr(runtime, "fetch", lambda *a, **k: {"files": 1, "bytes": 1, "seconds": 1.0})
+    monkeypatch.setattr(runtime, "_whence", lambda done: "")
+    commands = []
+    monkeypatch.setattr(runtime.subprocess, "run", lambda command, check: commands.append(command))
+    for uv in ("/usr/local/bin/uv", None):
+        monkeypatch.setattr(runtime.shutil, "which", lambda name, uv=uv: uv)
+        (tmp_path / ".smith-runtime").unlink(missing_ok=True)
+        assert runtime.install(str(manifest), python="/env/bin/python3.13")
+    assert len(commands) == 2
+    assert all("--break-system-packages" in command for command in commands)
