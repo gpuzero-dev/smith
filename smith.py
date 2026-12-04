@@ -1747,6 +1747,11 @@ class Running:
         if self.identity:
             # Its own, which uv and torch keep their caches under.
             env["HOME"] = os.path.join(self.job_dir, "home")
+            # Its temporary folder, in its own and on the runs' disk: the
+            # folder of the stores is not the job's to write, and Ravex brings
+            # a fork's parent down here instead - gigabytes /tmp may not hold
+            # (GPU-577).
+            env["TMPDIR"] = os.path.join(self.job_dir, "tmp")
         for (_name, directory, _library), (_same, variable, _lib) in zip(self.caches, CACHES):
             env[variable] = directory
         #: Where they are shared, for a job that runs a repository: the
@@ -1999,7 +2004,7 @@ class Running:
         # Every job's, kernels included: their pushes are over, since no job
         # is taken while one goes on (``Agent.takes_jobs``).
         shutil.rmtree(os.path.join(config.runs, "_jobs"), ignore_errors=True)
-        for path in [os.path.join(self.job_dir, "home"), self.wheels] + [entry[1] for entry in self.caches]:
+        for path in [os.path.join(self.job_dir, name) for name in ("home", "tmp")] + [self.wheels] + [entry[1] for entry in self.caches]:
             os.makedirs(path, exist_ok=True)
         relative = os.path.relpath(store, config.runs).split(os.sep)
         if relative[0].startswith(("_", ".")):

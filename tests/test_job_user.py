@@ -82,7 +82,7 @@ places = {
     "smith": args["--smith"], "runs": runs, "envs": os.path.join(runs, "_envs"), "template": envs,
     "checkout": args["--checkout"], "venv": sys.prefix, "shared cache": os.path.join(runs, "_cache"),
     "logs": os.path.join(runs, "_logs"), "store": os.environ["RAVEX_STORAGE_PATH"], "cwd": os.getcwd(),
-    "home": os.environ["HOME"], "triton": os.environ["TRITON_CACHE_DIR"],
+    "home": os.environ["HOME"], "triton": os.environ["TRITON_CACHE_DIR"], "tmp": os.environ["TMPDIR"],
 }
 out = {"uid": os.getuid(), "gid": os.getgid(), "groups": os.getgroups(),
        "environ": can_read("/proc/%d/environ" % agent), "signal": can_signal(agent),
@@ -182,7 +182,10 @@ def test_a_job_runs_as_its_own_user_and_reaches_only_what_is_its_own(runs):
     written = seen["write"]
     for place in ("smith", "runs", "envs", "template", "checkout", "venv", "shared cache", "logs"):
         assert written[place] is False, place
-    for place in ("store", "cwd", "home", "triton"):
+    # Its temporary folder too, in its own folder on the runs' disk: Ravex
+    # brings a fork's parent down there when the folder of the stores is not
+    # the job's to write (GPU-577).
+    for place in ("store", "cwd", "home", "triton", "tmp"):
         assert written[place] is True, place
     # Its own virtual environment, kept for the next job with the commit as the agent's.
     assert seen["prefix"].startswith(str(checkout) + os.sep + ".smith-venv-")
