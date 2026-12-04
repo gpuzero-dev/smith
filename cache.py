@@ -117,6 +117,12 @@ KEY_FILE = "key.json"
 #: wrote: moving the code changed neither.
 LAYOUT = 1
 
+#: The directories whose files hold their own absolute paths: Inductor's
+#: compiled code names the file of each kernel, and autotuning writes beside
+#: it. Their key holds the path they are used at, so files compiled at one
+#: are never handed to a machine that uses them at another (GPU-581).
+PATH_BOUND = ("inductor",)
+
 #: The name a file has while a pull writes it. Such files are never pushed:
 #: one left by a pull that was killed is half a file under a name of its own.
 #: ``.ravex-`` is what ``ravex cache`` named them, and a directory on a
@@ -438,7 +444,8 @@ def _version(package: str) -> Optional[str]:
         return None
 
 
-def compute_key(name: str, libraries: Sequence[str] = (), gpus: Optional[Sequence[str]] = None) -> Key:
+def compute_key(name: str, libraries: Sequence[str] = (), gpus: Optional[Sequence[str]] = None,
+                at: Optional[str] = None) -> Key:
     """This machine's key for the directory called ``name``.
 
     torch's version is read with its local part, ``2.11.0+cu128``, which is
@@ -454,6 +461,8 @@ def compute_key(name: str, libraries: Sequence[str] = (), gpus: Optional[Sequenc
         "gpus": list(gpu_capabilities() if gpus is None else sorted(gpus)),
         "torch": _version("torch"),
     }
+    if name in PATH_BOUND and at:
+        fields["at"] = os.path.abspath(at).replace(os.sep, "/")
     for library in sorted(set(libraries)):
         fields["lib:" + library] = _version(library)
     return Key(fields)
@@ -677,6 +686,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("action", choices=("key", "pull", "push"))
     parser.add_argument("--name", required=True, help="which directory: wheels, triton, inductor, tilelang...")
     parser.add_argument("--dir", default=None, help="the directory to fill or send (pull, push)")
+    parser.add_argument("--at", default=None,
+                        help="where the files are used, when --dir is a copy of them (push); --dir otherwise")
     parser.add_argument("--store", default=None,
                         help="where the cache lives: s3://bucket/prefix, sign+https://service, or a directory (pull, push)")
     parser.add_argument("--with", dest="libraries", action="append", default=[],
@@ -685,7 +696,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.action != "key" and not (args.dir and args.store):
         parser.error("%s needs --dir and --store" % args.action)
 
-    key = compute_key(args.name, libraries(args.libraries))
+    key = compute_key(args.name, libraries(args.libraries), at=args.at or args.dir)
     if args.action == "key":
         print(json.dumps({"id": key.id, **key.fields}, indent=2, sort_keys=True))
         return 0

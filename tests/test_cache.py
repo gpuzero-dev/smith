@@ -122,6 +122,26 @@ def test_a_library_named_with_with_is_part_of_the_key():
     assert plain.id != named.id
 
 
+def test_inductor_kernels_are_never_handed_to_another_path(tmp_path):
+    """Inductor's files name their own path, and autotuning writes beside it:
+    kernels compiled under one job's folder failed the next job, which could
+    not write there (GPU-581). Triton's do not, and stay shared."""
+    store = _cache.open_store(str(tmp_path / "store"))
+    first = str(tmp_path / "jobs" / "175" / "inductor")
+    _fill(first, {"ab/kernel.py": b"compiled"})
+    _cache.push(store, _cache.compute_key("inductor", gpus=["sm_89"], at=first), first)
+
+    moved = _cache.compute_key("inductor", gpus=["sm_89"], at=str(tmp_path / "jobs" / "cache" / "inductor"))
+    _cache.pull(store, moved, str(tmp_path / "other"))
+    assert not os.path.exists(tmp_path / "other" / "ab" / "kernel.py")
+
+    same = _cache.compute_key("inductor", gpus=["sm_89"], at=first)
+    _cache.pull(store, same, str(tmp_path / "again"))
+    assert _read(str(tmp_path / "again")) == {"ab/kernel.py": b"compiled"}
+
+    assert _cache.compute_key("triton", gpus=["sm_89"], at=first).id == _cache.compute_key("triton", gpus=["sm_89"]).id
+
+
 def test_the_command_line_pulls_what_it_pushed(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(_cache, "gpu_capabilities", lambda: ["sm_89"])
     first, second, store = (str(tmp_path / name) for name in ("first", "second", "store"))
@@ -340,10 +360,10 @@ def test_a_pull_waits_out_a_rate_limit_instead_of_dropping_the_cache(tmp_path, m
     files = {"k%02d.cubin" % index: b"kernel %d" % index for index in range(40)}
     _fill(first, files)
     store = "sign+%s/sign" % service.url
-    assert main(["push", "--name", "inductor", "--dir", first, "--store", store]) == 0
+    assert main(["push", "--name", "triton", "--dir", first, "--store", store]) == 0
 
     service.busy_once = True
-    assert main(["pull", "--name", "inductor", "--dir", second, "--store", store]) == 0
+    assert main(["pull", "--name", "triton", "--dir", second, "--store", store]) == 0
 
     assert _read(second) == files
     # The list of the files, then their signatures, all in one get_many since

@@ -83,10 +83,12 @@ environment under ``/proc`` - its token, the machine's keys - nor signal it,
 nor write what the next job runs: smith's own files, the template
 environments under ``_envs``, a repository's checkout and its virtual
 environment under ``_code``. The job writes its store, its output (through
-the descriptors the agent opened) and its own folder ``_jobs/<id>`` - its
-home, its uv cache, its kernels' caches, which are pulled from and pushed to
-its owner's cache as before but no longer shared with the machine's other
-jobs. ``ravex ship``, the kernels' push and the rendezvous run as the job's
+the descriptors the agent opened) and its own folders under ``_jobs``:
+``_jobs/<id>``, its home, and ``_jobs/cache``, its uv cache and its kernels'
+caches, at one path for every job because Inductor's hold absolute paths
+(GPU-581). Both are made new for each job; the caches are pulled from and
+pushed to its owner's cache as before but no longer shared with the
+machine's other jobs. ``ravex ship``, the kernels' push and the rendezvous run as the job's
 user too, since they run the job's Python; the next job is taken only once
 they are over, and starts by killing every process of that user. So does
 the job's end, but for its rendezvous: torchrun starts each rank in a
@@ -351,8 +353,9 @@ for name, directory, library in spec["caches"]:
                         shutil.copy2(path, target)
                 except OSError:
                     continue
+    # --at: where the files are used, which the copy pushed mid-run is not.
     subprocess.run([spec["python"], spec["cache_script"], "push", "--name", name,
-                    "--dir", source, "--store", spec["store"], "--with", library],
+                    "--dir", source, "--at", directory, "--store", spec["store"], "--with", library],
                    stdin=subprocess.DEVNULL)
     if source != directory:
         shutil.rmtree(source, ignore_errors=True)
@@ -1742,7 +1745,12 @@ class Running:
         #: kernels the next job loads and runs, written by whatever this one
         #: ran: a job's kernels then come from its owner's cache, which is
         #: pulled before it starts, and not from a machine's other jobs.
-        cache_root = os.path.join(self.job_dir, "cache") if self.identity else os.path.join(config.runs, "_cache")
+        #: With a job user, at one path for every job, under ``_jobs`` so that
+        #: each job starts with it empty: Inductor writes absolute paths into
+        #: what it caches, and a kernel compiled under ``_jobs/175`` had the
+        #: next job write its autotuning there, where it may not (GPU-581).
+        cache_root = os.path.join(config.runs, "_jobs", "cache") if self.identity else os.path.join(config.runs, "_cache")
+        self.cache_root = cache_root
         self.caches = [(name, os.path.join(cache_root, name), library) for name, _variable, library in CACHES]
         if self.identity:
             # Its own, which uv and torch keep their caches under.
@@ -2013,7 +2021,7 @@ class Running:
             raise RuntimeError("%r is not a run's store under this agent's runs" % store)
         os.makedirs(store, exist_ok=True)
         # The whole run, a resumed one as it was written before included.
-        for top in (self.job_dir, os.path.join(config.runs, relative[0])):
+        for top in (self.job_dir, self.cache_root, os.path.join(config.runs, relative[0])):
             for folder, dirs, files in os.walk(top):
                 for path in [folder] + [os.path.join(folder, name) for name in dirs + files]:
                     os.lchown(path, *self.identity)
