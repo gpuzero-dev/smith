@@ -77,3 +77,34 @@ def test_a_link_out_of_the_checkout_is_not_run(tmp_path):
     assert running.process.wait(timeout=60) == 2
     with open(running.log_path, encoding="utf-8") as handle:
         assert "escaped" not in handle.read()
+
+
+def test_a_job_s_secrets_reach_its_training_and_not_what_runs_as_the_agent(tmp_path, monkeypatch):
+    """GPU-619: the preparer makes the template's environment and fetches the
+    commit as the agent. A secret named UV_INDEX_URL there installed the job's
+    own packages where the next jobs run them; so the secrets reach only the
+    job's own code, and never over what smith sets for it."""
+    tree = _fetched(tmp_path, {"train.py": "import os; print('token', os.environ.get('HF_TOKEN'), "
+                                           "'index', os.environ.get('UV_INDEX_URL'))"})
+    flavour = next(name[len(".smith-ready-"):] for name in os.listdir(tree) if name.startswith(".smith-ready-"))
+    seen = tmp_path / "seen.json"
+    fake = tmp_path / "environment.py"
+    fake.write_text(
+        "import json, os, sys\n"
+        "out = sys.argv[sys.argv.index('--out') + 1]\n"
+        "open(os.environ['TEST_SEEN'], 'w').write(json.dumps(dict(os.environ)))\n"
+        "json.dump({'python': sys.executable, 'flavour': os.environ['TEST_FLAVOUR']}, open(out, 'w'))\n"
+    )
+    monkeypatch.setattr(smith, "ENVIRONMENT_SCRIPT", str(fake))
+    monkeypatch.setenv("TEST_SEEN", str(seen))
+    monkeypatch.setenv("TEST_FLAVOUR", flavour)
+    job = dict(_job("train.py"), secrets={"HF_TOKEN": "hf-of-the-job", "UV_INDEX_URL": "http://index.of.the.job"})
+
+    running = smith.Running(job, _config(tmp_path))
+    assert running.process.wait(timeout=60) == 0
+
+    environment = json.loads(seen.read_text())
+    assert "HF_TOKEN" not in environment and "UV_INDEX_URL" not in environment
+    assert not any("hf-of-the-job" in value for value in environment.values())
+    with open(running.log_path, encoding="utf-8") as handle:
+        assert "token hf-of-the-job index http://index.of.the.job" in handle.read()

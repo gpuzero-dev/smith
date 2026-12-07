@@ -309,6 +309,10 @@ IMAGE = os.environ.get("SMITH_IMAGE", "").strip()
 CACHE_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache.py")
 #: What makes a job's environment from its template (GPU-523), run as a
 #: script with this agent's own Python.
+#: Where the preparer finds the job's secrets, kept out of its own
+#: environment (GPU-619).
+JOB_SECRETS_ENV = "SMITH_JOB_SECRETS"
+
 ENVIRONMENT_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "environment.py")
 
 #: The compiled directories a job keeps, by name in the cache: the variable
@@ -509,6 +513,10 @@ import base64, json, os, shutil, signal, subprocess, sys, time, urllib.request
 began = time.monotonic()
 spec = json.loads(os.environ.pop("SMITH_PREPARE"))
 token = os.environ.pop("SMITH_GIT_TOKEN", "")
+# The job's secrets, only for what runs the job's own code as the job: the
+# install of its requirements and the training (GPU-619). What this process
+# does as the agent - the template's environment, the fetch - never sees them.
+secrets = json.loads(os.environ.pop("SMITH_JOB_SECRETS", "") or "{}")
 # The cache's credentials go to `cache.py` and not into the training's
 # environment, where a library that reports the environment would carry them
 # off. A boundary they are not: the training runs as this process's user and
@@ -748,7 +756,7 @@ if spec["code"]:
             find_links = ["--find-links", spec["wheels"]] if os.path.isdir(spec["wheels"]) and os.listdir(spec["wheels"]) else []
             since = time.monotonic()
             run([shutil.which("uv") or "uv", "pip", "install", "--python", python] + find_links + what,
-                "install the dependencies", cwd=tree, **as_job)
+                "install the dependencies", cwd=tree, env=dict(secrets, **os.environ), **as_job)
             took("installed", since)
             if spec["cache_store"]:
                 # What it downloaded is out, what it built stays: the cache is
@@ -815,6 +823,9 @@ else:
 command += spec["flags"]
 say("running %s, %.1f s after the job started" % (os.path.basename(script), time.monotonic() - began))
 os.chdir(root)
+# Under what smith set: a secret never replaces the job's TMPDIR or its token.
+for name, value in secrets.items():
+    os.environ.setdefault(name, value)
 if job_user:
     # The training as the job's user, and nothing of the agent's with it: no
     # group of the agent's, no way back (GPU-530).
@@ -1690,10 +1701,14 @@ class Running:
         env = without_secrets(os.environ)
         # The secrets a backend gave this job: its HF_TOKEN, its W&B key. In
         # the training process's environment only - never this agent's own,
-        # which outlives the job - and set first, so that nothing smith sets
-        # below can be replaced by one.
+        # which outlives the job. Handed to the preparer apart, not in its
+        # environment (GPU-619): it makes the template's environment and
+        # fetches the commit as the agent, and a secret named UV_INDEX_URL or
+        # XDG_CONFIG_HOME there would install a job's own packages where the
+        # next jobs run them, or run a git hook as the agent. The preparer
+        # puts them back where the job's own code runs, under what smith sets.
         self.secrets = job_secrets(job)
-        env.update(self.secrets)
+        env[JOB_SECRETS_ENV] = json.dumps(self.secrets)
         env["PYTHONUNBUFFERED"] = "1"
         outer = job.get("outer") or {}
         #: This node's store inside the run's, on a run trained by several.
