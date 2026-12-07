@@ -290,6 +290,8 @@ def test_a_job_is_not_given_what_is_the_agents_alone(tmp_path, monkeypatch):
         smith.Running(job, config)
     # What the machine costs, for the run's cost per token (GPU-522).
     assert env["RAVEX_PRICE_PER_HOUR"] == "1.89"
+    # torchrun waits the agent's whole grace before killing the ranks (GPU-619).
+    assert env["TORCH_ELASTIC_SHUTDOWN_TIMEOUT"] == str(int(smith.STOP_GRACE_SECONDS))
 
 
 def test_the_machine_s_secrets_are_not_the_job_s(monkeypatch):

@@ -1710,6 +1710,11 @@ class Running:
         self.secrets = job_secrets(job)
         env[JOB_SECRETS_ENV] = json.dumps(self.secrets)
         env["PYTHONUNBUFFERED"] = "1"
+        # torchrun SIGKILLs its ranks 30 s after a stop unless told otherwise,
+        # and a model of a few billion parameters takes longer than that to
+        # write its last checkpoint: the grace this agent gives the job is the
+        # grace torchrun gives the ranks (GPU-619, GPU-509).
+        env["TORCH_ELASTIC_SHUTDOWN_TIMEOUT"] = str(int(STOP_GRACE_SECONDS))
         outer = job.get("outer") or {}
         #: This node's store inside the run's, on a run trained by several.
         self.member = str(outer.get("member") or "")
