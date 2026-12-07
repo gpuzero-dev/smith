@@ -12,6 +12,7 @@ as itself. Elsewhere - Windows, a user that is not root - only that refusal
 is checked.
 """
 
+import io
 import json
 import os
 import stat
@@ -428,3 +429,35 @@ def test_a_kill_reaches_what_left_the_jobs_group_as_the_agents_user(tmp_path):
     assert _until(lambda: _gone(pid))
     running.process.wait(timeout=10)
     running.close()
+
+
+def test_kill_user_goes_on_until_a_pass_finds_nobody(monkeypatch):
+    """GPU-619: one pass over /proc missed a child forked while it was read.
+    Here 10 forks 11 as it is killed, and 12 is a zombie of the same user."""
+    alive = {"10": ("1000", 5, "S"), "12": ("1000", 5, "Z"), "13": ("0", 5, "S"), "14": ("1000", 3, "S")}
+    killed = []
+
+    def kill(pid, _sig):
+        killed.append(pid)
+        alive.pop(str(pid), None)
+        if pid == 10:
+            alive["11"] = ("1000", 5, "S")
+
+    def fake_open(path, *_args, **_kwargs):
+        pid, what = path.split("/")[2:4]
+        if pid not in alive:
+            raise FileNotFoundError(path)
+        uid, session, state = alive[pid]
+        if what == "status":
+            text = "Name: x\nUid: %s %s %s %s\n" % (uid, uid, uid, uid)
+        else:
+            text = "%s (a) b) %s 1 1 %d 0\n" % (pid, state, session)
+        return io.StringIO(text)
+
+    monkeypatch.setattr(smith.os, "listdir", lambda _p: list(alive) + ["self"])
+    monkeypatch.setattr(smith.os, "kill", kill)
+    monkeypatch.setattr(smith, "open", fake_open, raising=False)
+    monkeypatch.setattr(smith.signal, "SIGKILL", 9, raising=False)
+    monkeypatch.setattr(smith.time, "sleep", lambda _s: None)
+    smith.kill_user((1000, 1000), spare=(3,))
+    assert killed == [10, 11]

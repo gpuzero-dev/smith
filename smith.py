@@ -1095,21 +1095,36 @@ def kill_user(identity: Optional[Tuple[int, int]], spare: Tuple[int, ...] = ()) 
     GPU memory; and a daemon that left with ``setsid`` would run beside the
     next job, under the same uid, where it could read that job's environment.
     By the real uid in ``/proc/<pid>/status``, which a process cannot hide
-    the way it can make its ``/proc`` folder root's."""
+    the way it can make its ``/proc`` folder root's.
+
+    Pass after pass until one finds nobody (GPU-619): a process that forked
+    while a pass read ``/proc`` left a child the pass had already gone by.
+    Bounded, so that a user whose processes cannot be killed does not hold
+    the agent; a zombie is dead already and not counted."""
     if identity is None:
         return
-    for name in os.listdir("/proc"):
-        if not name.isdigit():
-            continue
-        try:
-            with open("/proc/%s/status" % name, encoding="utf-8") as handle:
-                uids = next(line for line in handle if line.startswith("Uid:")).split()[1:]
-            with open("/proc/%s/stat" % name, encoding="utf-8") as handle:
-                session = int(handle.read().rsplit(")", 1)[1].split()[3])
-            if str(identity[0]) in uids and session not in spare:
-                os.kill(int(name), signal.SIGKILL)
-        except (OSError, StopIteration, ValueError, IndexError):
-            continue
+    for _ in range(KILL_PASSES):
+        found = False
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                with open("/proc/%s/status" % name, encoding="utf-8") as handle:
+                    uids = next(line for line in handle if line.startswith("Uid:")).split()[1:]
+                with open("/proc/%s/stat" % name, encoding="utf-8") as handle:
+                    fields = handle.read().rsplit(")", 1)[1].split()
+                if str(identity[0]) in uids and int(fields[3]) not in spare and fields[0] != "Z":
+                    os.kill(int(name), signal.SIGKILL)
+                    found = True
+            except (OSError, StopIteration, ValueError, IndexError):
+                continue
+        if not found:
+            return
+        time.sleep(0.05)
+
+
+#: The passes :func:`kill_user` makes at most over ``/proc``.
+KILL_PASSES = 20
 
 
 def runtimes_of(locks: str) -> Tuple[List[str], str]:
