@@ -278,6 +278,8 @@ ALONE_EXIT = 75
 
 #: Seconds between two attempts at sending what a finished run left unsent.
 SHIP_RETRY_SECONDS = 30.0
+#: How long a store's sending may keep failing before it is given up.
+SHIP_GIVE_UP_SECONDS = 6 * 3600.0
 
 #: Most lines of output one post carries, and most bytes read per poll.
 LOG_BATCH = 500
@@ -2325,6 +2327,8 @@ class Agent:
         self._ship_env = without_secrets(os.environ)
         #: Per store, the token of the job that trained it.
         self.ship_token: Dict[str, str] = {}
+        #: Per store whose sending failed, when it first did.
+        self.ship_failing: Dict[str, float] = {}
         #: Kernels of finished jobs on their way to their caches.
         self.pushing: List[subprocess.Popen] = []
         #: What is wrong with this machine, when its GPUs failed the check:
@@ -2676,11 +2680,16 @@ class Agent:
                 return
             self.shipping = None
             if code == 0:
-                del self.to_ship[store]
-                self.ship_python.pop(store, None)
-                self.ship_token.pop(store, None)
+                self._forget_ship(store)
                 if not first:
                     log("what %s had left reached the backend" % store)
+            elif time.monotonic() - self.ship_failing.setdefault(store, time.monotonic()) > SHIP_GIVE_UP_SECONDS:
+                # Not for ever (GPU-619): a store whose token was revoked, or
+                # whose environment is gone, started a process every half
+                # minute for the agent's life. What it holds stays on disk.
+                log("%s: giving up sending what it has left after %.0f hours; it stays in the store"
+                    % (store, SHIP_GIVE_UP_SECONDS / 3600))
+                self._forget_ship(store)
             else:
                 # Said once per store, not every half minute.
                 if first:
@@ -2713,6 +2722,11 @@ class Agent:
                 )
                 self.shipping = (store, process, due >= 0)
                 return
+
+    def _forget_ship(self, store: str) -> None:
+        del self.to_ship[store]
+        for queue in (self.ship_python, self.ship_token, self.ship_failing):
+            queue.pop(store, None)
 
     def _report_until_heard(self, job_id: int, state: str, message: Optional[str], run_id: Optional[str]) -> None:
         # The end of a job is the one report that must not be lost: without it

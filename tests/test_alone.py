@@ -619,3 +619,20 @@ def test_a_refused_heartbeat_still_watches_the_job_but_takes_none(monkeypatch):
     assert watched == [1], "the job was not watched while the heartbeat was refused"
     assert taken == [], "a job was taken without a heartbeat that went through"
     assert exited.value.code == 1
+
+
+def test_a_store_that_never_ships_is_given_up(monkeypatch):
+    """GPU-619: a store that failed every time started `ravex ship` every
+    half minute for the agent's whole life."""
+    agent = _agent(0)
+    clock = [1000.0]
+    monkeypatch.setattr(smith.time, "monotonic", lambda: clock[0])
+    agent.to_ship["store"], agent.ship_python["store"], agent.ship_token["store"] = 0.0, "python", "t"
+    failed = types.SimpleNamespace(poll=lambda: 1)
+    agent.shipping = ("store", failed, True)
+    agent.ship()
+    assert "store" in agent.to_ship
+    clock[0] += smith.SHIP_GIVE_UP_SECONDS + 1
+    agent.shipping = ("store", failed, False)
+    agent.ship()
+    assert not agent.to_ship and not agent.ship_python and not agent.ship_token and not agent.ship_failing
