@@ -111,6 +111,11 @@ RUN pip install uv==0.13.8
 # the container toolkit's /dev/nvidia*, which any user may open.
 RUN useradd --no-create-home --uid 10001 --user-group job
 ENV SMITH_JOB_USER=job
+# A node that has heard nothing from its backend for half an hour stops its
+# job, so the last checkpoint is written, and gives its machine back: with the
+# backend down nobody else does, and the GPUs stay billed (GPU-365). The
+# README always said 30 here; the image never set it (GPU-619).
+ENV SMITH_ALONE_MINUTES=30
 # Root's and read-only to anyone else (GPU-530), as in Dockerfile.
 COPY . /app/smith
 RUN chmod -R u=rwX,go=rX /app/smith
