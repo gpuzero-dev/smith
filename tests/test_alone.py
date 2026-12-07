@@ -501,11 +501,13 @@ def test_a_refused_end_still_ships_the_run_and_its_kernels():
     push, and the metrics Ravex kept through an outage were lost (GPU-530)."""
     agent = _agent()
     pushed = []
+    # Still pushing what it compiled while running: tracked with the last push (GPU-619).
+    mid_push = types.SimpleNamespace(poll=lambda: None)
     agent.current = types.SimpleNamespace(
         id=7, run_id="r-001", store="store", rendezvous=None, outputs=[], stop_requested_at=None,
         process=types.SimpleNamespace(poll=lambda: 0), serve_when_ready=lambda: None, kill=lambda: None,
         close=lambda: None, fault=lambda: None, python=lambda: "python", job_token="gzjt_seven",
-        push_caches=lambda _config: pushed.append(True),
+        push_caches=lambda _config: pushed.append(True), mid_push=mid_push,
     )
     agent.send_logs = lambda: None
 
@@ -516,7 +518,7 @@ def test_a_refused_end_still_ships_the_run_and_its_kernels():
     agent.watch()
     assert agent.current is None
     assert "store" in agent.to_ship and agent.ship_python["store"] == "python"
-    assert pushed == [True]
+    assert pushed == [True] and agent.pushing == [mid_push]
     # `ravex ship` runs the job's Ravex, so with the job's token, not the agent's (GPU-530).
     started = []
     agent.config.token = "agent-token"

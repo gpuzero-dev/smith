@@ -2573,9 +2573,12 @@ class Agent:
                 self.to_ship[running.store] = time.monotonic()
                 self.ship_python[running.store] = python
                 self.ship_token[running.store] = running.job_token
-            pushing = running.push_caches(self.config)
-            if pushing is not None:
-                self.pushing.append(pushing)
+            # The push the job started while running goes on with the last
+            # one (GPU-619): untracked, it was neither waited for before the
+            # next job nor said in the heartbeat, nor reaped.
+            for pushing in (running.mid_push, running.push_caches(self.config)):
+                if pushing is not None:
+                    self.pushing.append(pushing)
             return
         if self.reclaimed.is_set() and running.stop_requested_at is None:
             # The same interruption as a cancel, so that Ravex writes its last
