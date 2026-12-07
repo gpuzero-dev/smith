@@ -365,3 +365,24 @@ def test_another_refusal_of_the_running_report_is_not_a_cancel(monkeypatch):
     with pytest.raises(smith.Refusal):
         agent.watch()
     assert stopped == []
+
+
+def test_after_a_sigterm_the_job_s_last_lines_and_end_are_sent_once(monkeypatch):
+    """GPU-619: the agent stopped its job and exited, and the backend showed
+    the run as going until its reaper found the node gone."""
+    agent = _agent()
+    agent.current, _stopped = _running()
+    output = types.SimpleNamespace(done=False)
+    agent.current.outputs = [output]
+    sent, reported = [], []
+    monkeypatch.setattr(agent, "send_logs", lambda: sent.append(output.done))
+
+    def report(*args):
+        reported.append(args)
+        raise smith.Unreachable("down")
+
+    monkeypatch.setattr(agent, "report", report)
+    agent.tell_stopped()
+    assert sent == [True]
+    assert reported == [(7, smith.INTERRUPTED, "the machine running it was stopped", "abc")]
+    assert agent.current is None

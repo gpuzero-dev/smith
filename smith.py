@@ -2594,6 +2594,24 @@ class Agent:
             if serving is not None and getattr(serving, "rendezvous", None) is not None:
                 serving.stop_rendezvous()
 
+    def tell_stopped(self) -> None:
+        """After a SIGTERM stopped the job: its last lines and its end, sent
+        once each (GPU-619). Without them the run showed as going until the
+        reaper found the node gone, its last output never arrived; once and
+        not until heard, because the machine is going away."""
+        running = self.current
+        if running is None:
+            return
+        for output in running.outputs:
+            output.done = True
+        self.logs_after = 0.0
+        self.send_logs()
+        self.current = None
+        try:
+            self.report(running.id, INTERRUPTED, "the machine running it was stopped", running.run_id)
+        except (Unreachable, RuntimeError) as exc:
+            log("job %d: its end could not be reported (%s)" % (running.id, exc))
+
     def send_logs(self) -> None:
         """Send what the jobs printed since the last time; drop a finished
         job's output once all of it has arrived."""
@@ -2850,6 +2868,7 @@ def main() -> None:
     except Terminated:
         log("asked to stop; stopping the job first")
         agent.stop_job(CANCELLED)
+        agent.tell_stopped()
         raise SystemExit(143)
     except KeyboardInterrupt:
         if agent.current is not None and agent.current.process.poll() is None:
