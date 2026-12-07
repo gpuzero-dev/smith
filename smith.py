@@ -1127,6 +1127,19 @@ def kill_user(identity: Optional[Tuple[int, int]], spare: Tuple[int, ...] = ()) 
 KILL_PASSES = 20
 
 
+def boot_id() -> str:
+    """This boot of this machine (GPU-619): what the GPU check's marker is
+    named after, since the runs volume it sits on may be a network volume
+    that a new machine mounts, whose GPUs were never checked."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError:
+        # Not Linux: no GPU node runs there, and the agent's own start is
+        # the nearest thing to a boot.
+        return "pid%d" % os.getpid()
+
+
 def runtimes_of(locks: str) -> Tuple[List[str], str]:
     """The Pythons the image has a PyTorch lock for, and that PyTorch, read
     from the locks' file names and torch's wheel in them."""
@@ -1981,7 +1994,7 @@ class Running:
                 "gpu_check": config.check_gpus,
                 "gpu_check_script": _GPU_CHECK,
                 "gpu_check_seconds": GPU_CHECK_SECONDS,
-                "gpu_checked": os.path.join(config.runs, "_logs", ".gpus-checked"),
+                "gpu_checked": os.path.join(config.runs, "_logs", ".gpus-checked-" + boot_id()),
                 "fault_file": self.fault_path,
                 "ready": self.ready_path,
                 "code": None if self.code is None else {
