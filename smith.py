@@ -2338,6 +2338,19 @@ class Agent:
             log("the provider will reclaim this machine soon")
             self.reclaimed.set()
 
+    @staticmethod
+    def _after_failure(exc: BaseException, every: float) -> float:
+        """The wait until the next poll after a call to the backend failed."""
+        if isinstance(exc, Unreachable):
+            # Not every two seconds while it is away, nor all at the same
+            # moment when it is back: hundreds of nodes asking in step is
+            # what keeps a backend that just restarted down (GPU-474).
+            return backoff(every)
+        log(str(exc))
+        if isinstance(exc, Refusal) and (exc.status >= 500 or exc.status in TOKEN_REFUSED):
+            return backoff(every)
+        return every
+
     def alone(self) -> bool:
         """Whether the backend has been silent for longer than the agent
         waits for it (GPU-365)."""
@@ -2765,29 +2778,30 @@ class Agent:
                 continue
             polled = time.monotonic()
             self.ship()
+            beaten = False
             try:
                 self.beat()
                 every = POLL_SECONDS
-                if not self.reconciled:
+                beaten = True
+            except (Unreachable, RuntimeError) as exc:
+                every = self._after_failure(exc, every)
+            # The job is watched whatever the heartbeat got (GPU-619): a
+            # heartbeat the backend refuses for good used to leave the job's
+            # end unread, its cancels unheard and the node busy for ever.
+            # Only a new job waits for a heartbeat that went through.
+            try:
+                if beaten and not self.reconciled:
                     self.reconcile()
                 if self.current is None:
                     # None taken on a machine that is going, or with a
                     # fault: the loop still beats, sends logs and serves a
                     # rendezvous, with nothing to watch.
-                    if self.takes_jobs():
+                    if beaten and self.takes_jobs():
                         self.take()
                 else:
                     self.watch()
-            except Unreachable:
-                # Not every two seconds while it is away, nor all at the
-                # same moment when it is back: hundreds of nodes asking in
-                # step is what keeps a backend that just restarted down
-                # (GPU-474).
-                every = backoff(every)
-            except RuntimeError as exc:
-                log(str(exc))
-                if isinstance(exc, Refusal) and (exc.status >= 500 or exc.status in TOKEN_REFUSED):
-                    every = backoff(every)
+            except (Unreachable, RuntimeError) as exc:
+                every = self._after_failure(exc, every)
             if self.alone():
                 self.give_up()
             time.sleep(LOG_SECONDS)

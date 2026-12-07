@@ -577,3 +577,45 @@ def test_a_backend_that_is_away_is_asked_less_often_and_not_in_step():
     assert all(smith.POLL_SECONDS <= wait <= 3 * smith.POLL_SECONDS * 2 / 2 for wait in waits)
     assert len(set(waits)) > 1
     assert smith.backoff(10_000.0) <= smith.POLL_MOST_SECONDS * 1.5
+
+
+def test_a_refused_heartbeat_still_watches_the_job_but_takes_none(monkeypatch):
+    """GPU-619: the heartbeat and the job's watch were one `try`, so a
+    heartbeat refused for good left the job's end unread and the node busy
+    for ever. The job is watched anyway; a new one waits for a heartbeat."""
+    agent = _agent(0)
+    agent.current = object()
+    watched, taken = [], []
+    for name in ("reconcile", "start_spot_watch", "send_logs", "ship", "keep_stopping"):
+        monkeypatch.setattr(agent, name, lambda: None)
+
+    def beat():
+        raise smith.Refusal("POST /api/agents/heartbeat: 422", 422)
+
+    def watch():
+        watched.append(1)
+        if len(watched) == 1:
+            agent.current = None
+            return
+        raise SystemExit(0)
+
+    monkeypatch.setattr(agent, "beat", beat)
+    monkeypatch.setattr(agent, "watch", watch)
+    monkeypatch.setattr(agent, "take", lambda: taken.append(1) or (_ for _ in ()).throw(SystemExit(0)))
+    monkeypatch.setattr(agent, "takes_jobs", lambda: True)
+    monkeypatch.setattr(smith, "POLL_SECONDS", 0.0)
+    monkeypatch.setattr(smith.time, "sleep", lambda _s: None)
+    calls = {"n": 0}
+
+    def stop_after_a_few():
+        calls["n"] += 1
+        if calls["n"] > 5:
+            raise SystemExit(1)
+        return False
+
+    monkeypatch.setattr(agent, "alone", stop_after_a_few)
+    with pytest.raises(SystemExit) as exited:
+        agent.run()
+    assert watched == [1], "the job was not watched while the heartbeat was refused"
+    assert taken == [], "a job was taken without a heartbeat that went through"
+    assert exited.value.code == 1
