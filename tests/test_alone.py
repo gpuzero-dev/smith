@@ -665,3 +665,66 @@ def test_a_job_that_cannot_start_leaves_no_log_open(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         smith.Running(job, config)
     assert opened and all(handle.closed for handle in opened)
+
+
+def test_room_is_made_from_what_was_used_the_longest_ago_and_never_a_store(tmp_path, monkeypatch):
+    """GPU-620: below the threshold, environments, release trees, checkouts
+    and sent logs go, the least recently used first, until there is room;
+    a run's store, an environment `ravex ship` still uses and the log of a
+    job still being sent stay."""
+    runs = tmp_path / "runs"
+    made_at = {}
+
+    def make(relative, marker, when):
+        path = runs / relative
+        path.mkdir(parents=True)
+        (path / "big").write_bytes(b"x")
+        if marker:
+            (path / marker).write_text("{}")
+            os.utime(path / marker, (when, when))
+        made_at[relative] = when
+
+    make("_envs/py3.12-torch2.11-old", ".smith-ready", 100)
+    make("_envs/py3.12-torch2.11-shipping", ".smith-ready", 50)
+    make("_envs/py3.12-torch2.11-new", ".smith-ready", 900)
+    make("_envs/_ravex/0.22.9", ".smith-ready", 200)
+    make("_code/github.com-a-b/" + "c" * 40, ".smith-fetched", 300)
+    make("harold-001", None, 10)
+    (runs / "_logs").mkdir()
+    for name, when in (("job-1.log", 150), ("job-2.log", 20)):
+        (runs / "_logs" / name).write_text("out")
+        os.utime(runs / "_logs" / name, (when, when))
+    agent = _agent(0)
+    agent.config.runs = str(runs)
+    agent.config.min_free_gb = 10.0
+    agent.ship_python["store"] = str(runs / "_envs/py3.12-torch2.11-shipping/python/bin/python3")
+    agent.tails = [types.SimpleNamespace(path=str(runs / "_logs" / "job-2.log"))]
+    removed = []
+    real_rmtree, real_remove = smith.shutil.rmtree, smith.os.remove
+
+    def rmtree(path, **kwargs):
+        removed.append(os.path.relpath(path, runs).replace(os.sep, "/"))
+        real_rmtree(path, **kwargs)
+
+    def remove(path):
+        if not path.endswith((".smith-ready", ".smith-fetched")):
+            removed.append(os.path.relpath(path, runs).replace(os.sep, "/"))
+        real_remove(path)
+
+    monkeypatch.setattr(smith.shutil, "rmtree", rmtree)
+    monkeypatch.setattr(smith.os, "remove", remove)
+    # Each removal frees 3 GB of the 10 asked for, from 2 GB free.
+    monkeypatch.setattr(smith.shutil, "disk_usage",
+                        lambda _path: types.SimpleNamespace(free=(2 + 3 * len(removed)) * 1e9))
+    agent.make_room()
+    assert removed == ["_envs/py3.12-torch2.11-old", "_logs/job-1.log", "_envs/_ravex/0.22.9"]
+    assert not (runs / "_envs/py3.12-torch2.11-old").exists()
+    assert (runs / "harold-001").is_dir() and (runs / "_envs/py3.12-torch2.11-shipping/.smith-ready").is_file()
+    assert (runs / "_logs/job-2.log").is_file() and (runs / "_envs/py3.12-torch2.11-new/.smith-ready").is_file()
+    # Off by default, and nothing at all while a kernel push runs.
+    removed.clear()
+    agent.pushing = [types.SimpleNamespace(poll=lambda: None)]
+    agent.make_room()
+    agent.pushing, agent.config.min_free_gb = [], 0.0
+    agent.make_room()
+    assert removed == []

@@ -113,6 +113,8 @@ def ensure(
     if os.path.isfile(marker):
         with open(marker, encoding="utf-8") as handle:
             python = json.load(handle)["python"]
+        # When it was last used, for the agent that makes room (GPU-620).
+        os.utime(marker)
         say("libraries ready: Python %(python)s, PyTorch %(torch)s, Ravex %(ravex)s, Moonclip %(moonclip)s" % versions)
         return python
     uv = shutil.which("uv")
@@ -171,6 +173,7 @@ def release_tree(root: str, ravex: str) -> str:
     home = os.path.join(root, "_ravex", ravex)
     marker = os.path.join(home, ".smith-ready")
     if os.path.isfile(marker):
+        os.utime(marker)
         return home
     shutil.rmtree(home, ignore_errors=True)
     os.makedirs(home)

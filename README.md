@@ -204,6 +204,12 @@ its own pod or instance with the key the provider puts in it (`RUNPOD_API_KEY`,
 `CONTAINER_API_KEY`), elsewhere it exits with status 75 and leaves the rest to
 what started it. With the backend down nobody else ends a node, and its GPUs
 stay billed.
+`SMITH_MIN_FREE_GB` (20 in the GPU image, off unless set elsewhere): before a
+job is taken with less than that free on the runs' disk, smith removes what a
+job makes again when it needs it - template environments, Ravex release trees,
+repositories' checkouts, the logs of jobs already sent - the least recently
+used first, until there is that much. Never a run's store, and never what a
+finished job's process still uses.
 `SMITH_IMAGE`, which the GPU image sets to its own tag, is written as the first
 line of every job's output: `[smith] image ghcr.io/.../smith-gpu:<commit>`.
 

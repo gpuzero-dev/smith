@@ -698,6 +698,8 @@ if spec["code"]:
     fetched = os.path.join(tree, ".smith-fetched")
     if os.path.isfile(fetched):
         say("%s at %s, fetched before" % (code["repo"], short))
+        # When it was last used, for the agent that makes room (GPU-620).
+        os.utime(fetched)
     else:
         # From nothing each time: a fetch cut short leaves no marker.
         shutil.rmtree(tree, ignore_errors=True)
@@ -901,6 +903,10 @@ class Config:
     #: stopped and the machine ended (see "A node the backend no longer
     #: answers" above); 0 never.
     alone_minutes: float = 0.0
+    #: Free space, in GB, the runs' disk keeps before a job is taken: below
+    #: it, what is made again on demand goes, the least recently used first
+    #: (:meth:`Agent.make_room`, GPU-620); 0 never.
+    min_free_gb: float = 0.0
     #: What this machine costs an hour, in dollars, when whoever rented it
     #: says so: a job is told it as ``RAVEX_PRICE_PER_HOUR``, and the run
     #: reports its cost per token. None says nothing.
@@ -986,6 +992,7 @@ class Config:
             pythons=pythons,
             torch=torch,
             alone_minutes=max(0.0, float(env("SMITH_ALONE_MINUTES") or raw.get("alone_minutes", 0) or 0)),
+            min_free_gb=max(0.0, float(env("SMITH_MIN_FREE_GB") or raw.get("min_free_gb", 0) or 0)),
             price_per_hour=float(env("SMITH_PRICE_PER_HOUR") or raw.get("price_per_hour", 0) or 0) or None,
             job_user=str(env("SMITH_JOB_USER") or raw.get("job_user") or ""),
         )
@@ -2337,6 +2344,9 @@ class Agent:
         self.ship_failing: Dict[str, float] = {}
         #: Kernels of finished jobs on their way to their caches.
         self.pushing: List[subprocess.Popen] = []
+        #: Whether :meth:`make_room` has said it found nothing left to remove,
+        #: so that it says so once and not at every poll.
+        self.room_said = False
         #: What is wrong with this machine, when its GPUs failed the check:
         #: said in every heartbeat, and no job is taken while it stands.
         self.fault: Optional[str] = None
@@ -2487,6 +2497,88 @@ class Agent:
         if run_id is not None:
             body["run_id"] = run_id
         return self.backend.call("PATCH", "/api/jobs/%d" % job_id, body) or {}
+
+    def make_room(self) -> None:
+        """Below ``min_free_gb`` on the runs' disk, remove what a job makes
+        again when it needs it, the least recently used first, until there is
+        enough (GPU-620): the template environments and Ravex release trees
+        under ``_envs``, the repositories' checkouts under ``_code``, and the
+        logs of jobs whose output has all been sent. Each environment's and
+        checkout's marker is touched when a job uses it, so its time says
+        when it was last used.
+
+        Never a run's store: whether it is all in the bucket is Ravex's and
+        Moonclip's to say (GPU-621). Never what a process of a finished job
+        still runs from: the environment ``ravex ship`` or a run's served
+        rendezvous uses, and nothing at all while a kernel push still runs.
+        Called before a job is taken, when no job is running."""
+        limit = self.config.min_free_gb * 1e9
+        if limit <= 0 or any(process.poll() is None for process in self.pushing):
+            return
+        runs = self.config.runs
+        try:
+            if shutil.disk_usage(runs).free >= limit:
+                self.room_said = False
+                return
+            in_use = list(self.ship_python.values())
+            if self.serving is not None and self.serving.python() is not None:
+                in_use.append(str(self.serving.python()))
+            sending = {os.path.abspath(tail.path) for tail in self.tails}
+            for _used, path, marker in sorted(self._removable(runs), key=lambda entry: entry[0]):
+                if any(os.path.abspath(python).startswith(os.path.abspath(path) + os.sep) for python in in_use):
+                    continue
+                if os.path.abspath(path) in sending:
+                    continue
+                if marker is not None:
+                    # First, so that what is left of a removal cut short is
+                    # never taken as ready: it is made again from nothing.
+                    os.remove(marker)
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.remove(path)
+                log("removed %s, unused the longest, to keep %.0f GB free" % (path, self.config.min_free_gb))
+                if shutil.disk_usage(runs).free >= limit:
+                    self.room_said = False
+                    return
+            if not self.room_said:
+                self.room_said = True
+                log("%s has less than %.0f GB free and nothing left that a job makes again"
+                    % (runs, self.config.min_free_gb))
+        except OSError as exc:
+            log("could not make room on %s: %s" % (runs, exc))
+
+    @staticmethod
+    def _removable(runs: str) -> List[Tuple[float, str, Optional[str]]]:
+        """What :meth:`make_room` may remove: when each was last used, its
+        path, and its marker - the file whose presence says it is whole."""
+        found: List[Tuple[float, str, Optional[str]]] = []
+
+        def add(path: str, marker: Optional[str]) -> None:
+            marker = marker if marker is not None and os.path.exists(marker) else None
+            found.append((os.path.getmtime(marker or path), path, marker))
+
+        envs = os.path.join(runs, "_envs")
+        for parent, names_marker in ((envs, ".smith-ready"), (os.path.join(envs, "_ravex"), ".smith-ready")):
+            if os.path.isdir(parent):
+                for name in os.listdir(parent):
+                    path = os.path.join(parent, name)
+                    if os.path.isdir(path) and not name.startswith((".", "_")):
+                        add(path, os.path.join(path, names_marker))
+        code = os.path.join(runs, "_code")
+        if os.path.isdir(code):
+            for place in os.listdir(code):
+                if os.path.isdir(os.path.join(code, place)):
+                    for commit in os.listdir(os.path.join(code, place)):
+                        path = os.path.join(code, place, commit)
+                        if os.path.isdir(path):
+                            add(path, os.path.join(path, ".smith-fetched"))
+        logs = os.path.join(runs, "_logs")
+        if os.path.isdir(logs):
+            for name in os.listdir(logs):
+                if name.startswith("job-") and os.path.isfile(os.path.join(logs, name)):
+                    add(os.path.join(logs, name), None)
+        return found
 
     def take(self) -> None:
         job = self.backend.call(
@@ -2867,6 +2959,7 @@ class Agent:
                     # fault: the loop still beats, sends logs and serves a
                     # rendezvous, with nothing to watch.
                     if beaten and self.takes_jobs():
+                        self.make_room()
                         self.take()
                 else:
                     self.watch()
