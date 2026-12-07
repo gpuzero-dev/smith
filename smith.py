@@ -1935,10 +1935,6 @@ class Running:
         logs = os.path.join(config.runs, "_logs")
         os.makedirs(logs, exist_ok=True)
         self.log_path = os.path.join(logs, "job-%d.log" % self.id)
-        self._log = open(self.log_path, "ab")
-        if IMAGE:
-            self._log.write(("[smith] image %s\n" % IMAGE).encode("utf-8"))
-            self._log.flush()
         # Not `tail`: that is the method that reads the last lines for a
         # failure's message.
         self.output = LogTail(self.id, self.log_path, self.hidden)
@@ -2039,15 +2035,25 @@ class Running:
             extra["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             extra["start_new_session"] = True
-        self.process = subprocess.Popen(
-            command,
-            env=env,
-            cwd=workdir,
-            stdout=self._log,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            **extra,
-        )
+        # Opened last, and closed when the start fails (GPU-619): a job that
+        # could not start left its log open in the agent for good.
+        self._log = open(self.log_path, "ab")
+        try:
+            if IMAGE:
+                self._log.write(("[smith] image %s\n" % IMAGE).encode("utf-8"))
+                self._log.flush()
+            self.process = subprocess.Popen(
+                command,
+                env=env,
+                cwd=workdir,
+                stdout=self._log,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                **extra,
+            )
+        except BaseException:
+            self._log.close()
+            raise
         log(
             "job %d (%s, %s) started as run %s, pid %d; output in %s"
             % (self.id, job["name"], job["mode"], self.run_id, self.process.pid, self.log_path)

@@ -636,3 +636,30 @@ def test_a_store_that_never_ships_is_given_up(monkeypatch):
     agent.shipping = ("store", failed, False)
     agent.ship()
     assert not agent.to_ship and not agent.ship_python and not agent.ship_token and not agent.ship_failing
+
+
+def test_a_job_that_cannot_start_leaves_no_log_open(tmp_path, monkeypatch):
+    """GPU-619: the job's log was opened before the start, and never closed
+    when the start failed."""
+    import sys
+
+    config = smith.Config(backend="http://127.0.0.1:1", name="n", hardware="h", runs=str(tmp_path / "runs"),
+                          python=sys.executable, scripts={"show": str(tmp_path / "show.py")}, **RUNTIMES)
+    made(tmp_path / "runs")
+    job = {"id": 1, "script": "show", "mode": "fresh", "name": "n", "run_ref": "r-001", "params": {},
+           "template": TEMPLATE, "job_token": "gzjt_the-jobs"}
+    opened = []
+
+    def recording_open(*args, **kwargs):
+        handle = open(*args, **kwargs)
+        opened.append(handle)
+        return handle
+
+    def no_start(*_args, **_kwargs):
+        raise OSError("no such interpreter")
+
+    monkeypatch.setattr(smith, "open", recording_open, raising=False)
+    monkeypatch.setattr(smith.subprocess, "Popen", no_start)
+    with pytest.raises(OSError):
+        smith.Running(job, config)
+    assert opened and all(handle.closed for handle in opened)
