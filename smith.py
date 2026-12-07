@@ -2550,7 +2550,16 @@ class Agent:
         running.push_while_running(self.config)
         if time.monotonic() - running.last_report >= REPORT_SECONDS:
             running.last_report = time.monotonic()
-            answer = self.report(running.id, "running", run_id=running.run_id)
+            try:
+                answer = self.report(running.id, "running", run_id=running.run_id)
+            except Refusal as exc:
+                if exc.status not in (404, 410):
+                    raise
+                # The backend has no such job of this node's (GPU-619): one
+                # deleted, or claimed again elsewhere. Nobody will see what it
+                # does, so it stops as if cancelled rather than hold the GPU.
+                log("job %d: the backend no longer has it (%s); stopping it" % (running.id, exc))
+                answer = {"state": "cancelled"}
             if answer.get("state") == "cancelled":
                 running.stop()
 

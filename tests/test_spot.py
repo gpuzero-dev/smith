@@ -339,3 +339,29 @@ def test_a_stopped_job_gets_minutes_for_its_final_checkpoint_then_is_killed(monk
     now[0] += smith.STOP_GRACE_SECONDS
     smith.Running.stop(job)
     assert killed == [True]
+
+
+@pytest.mark.parametrize("status", [404, 410])
+def test_a_job_the_backend_no_longer_has_is_stopped(monkeypatch, status):
+    """GPU-619: the running report refused with a 404 went up to the loop,
+    which logged it every few seconds while the job kept the GPU to its end."""
+    agent = _agent()
+    agent.current, stopped = _running()
+    agent.current.last_report = 0.0
+
+    def refused(*_args, **_kwargs):
+        raise smith.Refusal("PATCH /api/jobs/7: %d" % status, status)
+
+    monkeypatch.setattr(agent, "report", refused)
+    agent.watch()
+    assert stopped == ["cancelled by the backend"]
+
+
+def test_another_refusal_of_the_running_report_is_not_a_cancel(monkeypatch):
+    agent = _agent()
+    agent.current, stopped = _running()
+    agent.current.last_report = 0.0
+    monkeypatch.setattr(agent, "report", lambda *_a, **_k: (_ for _ in ()).throw(smith.Refusal("x: 403", 403)))
+    with pytest.raises(smith.Refusal):
+        agent.watch()
+    assert stopped == []
