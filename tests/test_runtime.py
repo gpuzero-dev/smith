@@ -530,9 +530,11 @@ def test_the_set_is_installed_into_a_python_uv_marks_as_externally_managed(tmp_p
     monkeypatch.setattr(runtime, "_whence", lambda done: "")
     commands = []
     monkeypatch.setattr(runtime.subprocess, "run", lambda command, check: commands.append(command))
-    for uv in ("/usr/local/bin/uv", None):
-        monkeypatch.setattr(runtime.shutil, "which", lambda name, uv=uv: uv)
-        (tmp_path / ".smith-runtime").unlink(missing_ok=True)
-        assert runtime.install(str(manifest), python="/env/bin/python3.13")
-    assert len(commands) == 2
-    assert all("--break-system-packages" in command for command in commands)
+    monkeypatch.setattr(runtime.shutil, "which", lambda name: "/usr/local/bin/uv")
+    assert runtime.install(str(manifest), python="/env/bin/python3.13")
+    assert len(commands) == 1 and "--break-system-packages" in commands[0]
+    # Without uv there is nothing to install with: that Python has no pip (GPU-619).
+    monkeypatch.setattr(runtime.shutil, "which", lambda name: None)
+    (tmp_path / ".smith-runtime").unlink(missing_ok=True)
+    with pytest.raises(RuntimeError, match="uv"):
+        runtime.install(str(manifest), python="/env/bin/python3.13")

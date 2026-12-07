@@ -69,8 +69,8 @@ bounded number of times (``RESIGNS``), instead of failing the file.
 **How.** Every file is split into pieces of ``PIECE`` bytes, and ``TRANSFERS``
 pieces of all the files are fetched at once, each with an HTTP range request,
 each retried on its own. A file whose source ignores ranges is fetched whole
-instead. Then each file is hashed, and the whole set is installed with uv
-(pip where uv is missing), ``--no-deps`` and from these files only: the
+instead. Then each file is hashed, and the whole set is installed with uv,
+``--no-deps`` and from these files only: the
 manifest already is the resolution, and nothing else is asked of any index.
 
 Only the standard library, like smith beside it: this runs before the heavy
@@ -488,12 +488,12 @@ def install(
         # 0.13 marks the Pythons it installs as externally managed: without
         # the flag every new environment failed at PyTorch, before the job
         # ran (GPU-576).
-        if uv:
-            command = [uv, "pip", "install", "--python", python, "--break-system-packages",
-                       "--no-deps", "--no-index", *paths]
-        else:
-            command = [python, "-m", "pip", "install", "--break-system-packages", "--no-deps", "--no-index", *paths]
-        subprocess.run(command, check=True)
+        # Every image has uv, which makes the environment this installs into
+        # (environment.py); that Python has no pip of its own.
+        if not uv:
+            raise RuntimeError("uv is not on this machine; it installs PyTorch")
+        subprocess.run([uv, "pip", "install", "--python", python, "--break-system-packages",
+                        "--no-deps", "--no-index", *paths], check=True)
         say("installed in %.1f s" % (time.monotonic() - started))
     finally:
         shutil.rmtree(directory, ignore_errors=True)

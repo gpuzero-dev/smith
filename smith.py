@@ -2748,15 +2748,7 @@ class Agent:
                 pass
             except Refusal as exc:
                 if exc.status < 500:
-                    if state != INTERRUPTED or exc.status not in (400, 422):
-                        raise
-                    # A backend older than this state refuses it (a 400, or
-                    # a 422 from its validation), and asking again would be
-                    # refused for ever: the job ended, and that is what it
-                    # is told.
-                    log("job %d: the backend does not take %r (%s); reporting it failed" % (job_id, state, exc))
-                    state = "failed"
-                    continue
+                    raise
                 # A backend failing for a moment, as during a deploy: the
                 # same word again, whatever the word. Raised, a job that had
                 # finished stayed "running" on the backend for good, since

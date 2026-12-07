@@ -125,9 +125,7 @@ PATH_BOUND = ("inductor",)
 
 #: The name a file has while a pull writes it. Such files are never pushed:
 #: one left by a pull that was killed is half a file under a name of its own.
-#: ``.ravex-`` is what ``ravex cache`` named them, and a directory on a
-#: machine's disk may still hold one.
-PARTIAL_PREFIXES = (".smith-cache-", ".ravex-")
+PARTIAL_PREFIX = ".smith-cache-"
 
 
 class Store(Protocol):
@@ -471,7 +469,7 @@ def compute_key(name: str, libraries: Sequence[str] = (), gpus: Optional[Sequenc
 def _write_atomic(path: str, data: bytes) -> None:
     """Write beside the target and rename, so a reader never sees half a file."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    handle, temp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=PARTIAL_PREFIXES[0])
+    handle, temp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=PARTIAL_PREFIX)
     try:
         with os.fdopen(handle, "wb") as out:
             out.write(data)
@@ -488,7 +486,7 @@ def _local_files(directory: str) -> List[str]:
     found = []
     for folder, _dirs, files in os.walk(directory):
         for name in files:
-            if name.startswith(PARTIAL_PREFIXES):
+            if name.startswith(PARTIAL_PREFIX):
                 continue
             found.append(os.path.relpath(os.path.join(folder, name), directory).replace(os.sep, "/"))
     return sorted(found)
