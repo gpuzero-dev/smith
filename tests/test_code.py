@@ -108,3 +108,73 @@ def test_a_job_s_secrets_reach_its_training_and_not_what_runs_as_the_agent(tmp_p
     assert not any("hf-of-the-job" in value for value in environment.values())
     with open(running.log_path, encoding="utf-8") as handle:
         assert "token hf-of-the-job index http://index.of.the.job" in handle.read()
+
+
+def test_rendezvous_env_holds_only_its_own_token_and_no_job_or_git_secrets(tmp_path):
+    """The rendezvous process runs as the job's user and outlives the job, so
+    its environment must never carry SMITH_GIT_TOKEN, job secrets, cache keys
+    or bucket credentials that training code could read from /proc."""
+    _fetched(tmp_path, {"train.py": "print('ok')"})
+    cfg = smith.Config(
+        backend="http://127.0.0.1:1",
+        name="n",
+        hardware="h",
+        runs=str(tmp_path / "runs"),
+        python=sys.executable,
+        scripts={},
+        code=True,
+        cache_service=True,
+        **RUNTIMES,
+    )
+    job = {
+        **_job("train.py"),
+        "job_token": "gzjt_secret_job_token",
+        "code": {"repo": REPO, "commit": COMMIT, "token": "ghs_private_repo_token"},
+        "secrets": {"HF_TOKEN": "hf_secret_value"},
+        "storage": {
+            "bucket": "b",
+            "prefix": "p",
+            "access_key": "AKIA_TEST",
+            "secret_key": "SECRET_ACCESS",
+            "session_token": "SESS_TOKEN",
+        },
+        "outer": {"serve": 29400, "token": "rvx_outer_token"},
+    }
+    running = smith.Running(job, cfg)
+    assert running.process.wait(timeout=60) == 0
+
+    assert running.rendezvous_env.get("RAVEX_JOB_TOKEN") == "rvx_outer_token"
+    for forbidden in (
+        "SMITH_GIT_TOKEN",
+        smith.JOB_SECRETS_ENV,
+        "SMITH_PREPARE",
+        "SMITH_CACHE_TOKEN",
+        "RAVEX_METRICS_TOKEN",
+        "MOONCLIP_S3_ACCESS_KEY",
+        "MOONCLIP_S3_SECRET_KEY",
+        "MOONCLIP_S3_SESSION_TOKEN",
+        "HF_TOKEN",
+    ):
+        assert forbidden not in running.rendezvous_env
+    joined = "\n".join(running.rendezvous_env.values())
+    for secret in ("ghs_private_repo_token", "hf_secret_value", "gzjt_secret_job_token", "SECRET_ACCESS"):
+        assert secret not in joined
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symbolic links need privileges on Windows")
+def test_prepare_never_follows_a_marker_symlink_when_writing(tmp_path):
+    """A symlink at .smith-ready-<flavour> planted inside the checkout must be
+    replaced with a regular marker file rather than followed to overwrite the
+    link's target."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me intact", encoding="utf-8")
+    tree = _fetched(tmp_path, {"train.py": "print('ran ok')"})
+    ready = next(tree / name for name in os.listdir(tree) if name.startswith(".smith-ready-"))
+    ready.unlink()
+    ready.symlink_to(victim)
+
+    running = smith.Running(_job("train.py"), _config(tmp_path))
+    assert running.process.wait(timeout=60) == 0
+    assert victim.read_text(encoding="utf-8") == "keep me intact"
+    assert not ready.is_symlink() and ready.is_file()
+

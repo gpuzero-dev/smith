@@ -689,6 +689,32 @@ if spec["gpu_check"] and not os.path.isfile(spec["gpu_checked"]):
     open(spec["gpu_checked"], "w").close()
     took("GPUs checked: %s" % last, since)
 
+# Whether ``path`` is a regular file and not a symbolic link: a repository or
+# its install runs untrusted code inside the checkout and must not redirect the
+# agent's marker reads or writes through a link.
+def is_marker(path):
+    return not os.path.islink(path) and os.path.isfile(path)
+
+
+def unlink_entry(path):
+    if not os.path.lexists(path):
+        return
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    else:
+        os.unlink(path)
+
+
+# Write a marker file without ever following a symbolic link at ``path``.
+def write_marker(path, text=""):
+    unlink_entry(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        if text:
+            handle.write(text)
+
+
 if spec["code"]:
     code = spec["code"]
     tree = code["tree"]
@@ -696,10 +722,14 @@ if spec["code"]:
     ready = os.path.join(tree, ".smith-ready-" + flavour)
     short = code["commit"][:12]
     fetched = os.path.join(tree, ".smith-fetched")
-    if os.path.isfile(fetched):
+    was_fetched = is_marker(fetched)
+    if was_fetched:
         say("%s at %s, fetched before" % (code["repo"], short))
         # When it was last used, for the agent that makes room (GPU-620).
-        os.utime(fetched)
+        if os.utime in getattr(os, "supports_follow_symlinks", set()):
+            os.utime(fetched, follow_symlinks=False)
+        else:
+            os.utime(fetched)
     else:
         # From nothing each time: a fetch cut short leaves no marker.
         shutil.rmtree(tree, ignore_errors=True)
@@ -717,7 +747,13 @@ if spec["code"]:
         run(["git", "-C", tree, "fetch", "-q", "--depth", "1", code["repo"], code["commit"]],
             "fetch commit %s; is the repository right, and is a private one given its token?" % short, env=env)
         run(["git", "-C", tree, "checkout", "-q", "--detach", "FETCH_HEAD"], "check out " + short, env=env)
-        open(fetched, "w").close()
+        # Drop any marker file or link the untrusted commit itself carried
+        # before writing our own, so a repository can neither forge a ready
+        # marker nor point our marker write outside the checkout.
+        for name in os.listdir(tree):
+            if name == ".smith-fetched" or name.startswith(".smith-ready-"):
+                unlink_entry(os.path.join(tree, name))
+        write_marker(fetched)
         took("fetched", since)
     # With a user of its own the job runs in a copy of the checkout, its own
     # to write, with the repository's files where its paths expect them: the
@@ -725,7 +761,7 @@ if spec["code"]:
     own = spec["work"] or tree
     if spec["work"]:
         copy_for_job(tree, own, "copy the checkout for the job")
-    if os.path.isfile(ready):
+    if was_fetched and is_marker(ready):
         with open(ready, encoding="utf-8") as handle:
             python = json.load(handle)["python"]
     else:
@@ -746,7 +782,7 @@ if spec["code"]:
                 # with this commit, sealed with the environment below. Not
                 # fetched until then: a job stopped halfway leaves a tree its
                 # user could write, which the next job fetches again instead.
-                os.remove(fetched)
+                unlink_entry(fetched)
                 shutil.rmtree(venv, ignore_errors=True)
                 os.makedirs(venv)
                 hand_over(tree)
@@ -775,9 +811,8 @@ if spec["code"]:
                 # job with this commit runs both.
                 run([sys.executable, "-I", "-c", spec["kill_user"]], "stop what the install left running", **as_job)
                 run([sys.executable, "-I", "-c", spec["seal"], tree], "keep the checkout from the job")
-                open(fetched, "w").close()
-        with open(ready, "w", encoding="utf-8") as handle:
-            json.dump({"python": python}, handle)
+                write_marker(fetched)
+        write_marker(ready, json.dumps({"python": python}))
     root = os.path.realpath(own)
     script = os.path.realpath(os.path.join(root, spec["script"]))
     # Inside the checkout and a file of it: a link that leads out is refused too.
@@ -1966,7 +2001,20 @@ class Running:
             # Started once the environment is ready (``serve_when_ready``):
             # the script, which dials it, starts after that too.
             self.serve_port = port
-        self.env = env
+        # Dedicated environment for the rendezvous process, which runs as the
+        # job's user and outlives the job: it needs only the run's rendezvous
+        # token and never SMITH_GIT_TOKEN, job secrets, or storage/cache keys,
+        # which another process of that same user could read from /proc.
+        rendezvous_env = without_secrets(os.environ)
+        rendezvous_env.pop(JOB_SECRETS_ENV, None)
+        rendezvous_env.pop("SMITH_PREPARE", None)
+        rendezvous_env["PYTHONUNBUFFERED"] = "1"
+        if self.identity:
+            rendezvous_env["HOME"] = os.path.join(self.job_dir, "home")
+            rendezvous_env["TMPDIR"] = os.path.join(self.job_dir, "tmp")
+        if token:
+            rendezvous_env["RAVEX_JOB_TOKEN"] = token
+        self.rendezvous_env = rendezvous_env
         #: What the preparer made, and why the machine failed, if it did.
         self.ready_path = os.path.join(logs, "job-%d.ready" % self.id)
         self.fault_path = os.path.join(logs, "job-%d.fault" % self.id)
@@ -2134,7 +2182,7 @@ class Running:
         self._rendezvous_log = open(os.path.join(logs, "job-%d.rendezvous.log" % self.id), "ab")
         self.rendezvous = subprocess.Popen(
             [python, "-m", "ravex._cli", "rendezvous", "--host", "0.0.0.0", "--port", str(self.serve_port)],
-            env=self.env,
+            env=self.rendezvous_env,
             stdout=self._rendezvous_log,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
@@ -2555,7 +2603,7 @@ class Agent:
         found: List[Tuple[float, str, Optional[str]]] = []
 
         def add(path: str, marker: Optional[str]) -> None:
-            marker = marker if marker is not None and os.path.exists(marker) else None
+            marker = marker if marker is not None and not os.path.islink(marker) and os.path.exists(marker) else None
             found.append((os.path.getmtime(marker or path), path, marker))
 
         envs = os.path.join(runs, "_envs")
