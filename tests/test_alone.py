@@ -342,6 +342,13 @@ def test_the_agent_s_bucket_keys_go_only_where_the_store_goes(tmp_path, monkeypa
     assert "MOONCLIP_S3_ACCESS_KEY" not in env and "RUNPOD_API_KEY" not in env
 
 
+def test_a_bucket_handed_with_a_job_needs_its_keys():
+    """A backend that sends a bucket and no keys is refused: no node has a
+    role of its own to write there with (GPU-637)."""
+    with pytest.raises(RuntimeError, match="without its keys"):
+        smith.Bucket.from_job({"bucket": "agents", "region": "eu-west-1"})
+
+
 def _gone(pid):
     """Whether ``pid`` is dead: a zombie nobody reaped counts, since it holds
     nothing (without --init, pytest may be the container's PID 1)."""

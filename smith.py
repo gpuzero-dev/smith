@@ -151,9 +151,8 @@ instance with the key the provider puts in every one for that
 (``RUNPOD_POD_ID`` and ``RUNPOD_API_KEY``, ``CONTAINER_ID`` and
 ``CONTAINER_API_KEY``): a container that merely exits is restarted, or kept
 and billed for its disk. Elsewhere it exits with :data:`ALONE_EXIT`, and
-what started it decides: on AWS the instance's user data shuts the instance
-down once the agent's container ends, which its launch template turns into
-a termination. A laptop running smith with the setting off is never touched.
+whatever started the container decides what that does to the machine. A
+laptop running smith with the setting off is never touched.
 
 **What one machine compiled, the next one does not (GPU-181).** The wheels
 uv builds from source - flash-attn takes from minutes to hours - and the
@@ -2356,7 +2355,7 @@ class Agent:
     def end_machine(self) -> None:
         """Delete this pod or instance with the key its provider gave it for
         that, where there is one. Every failure is said and left: the exit
-        that follows is the last resort, and on AWS it is enough."""
+        that follows is the last resort."""
         env = os.environ.get
         if env("RUNPOD_POD_ID") and env("RUNPOD_API_KEY"):
             pod = urllib.parse.quote(env("RUNPOD_POD_ID", ""))
@@ -2622,9 +2621,8 @@ class Agent:
                 running.stop()
 
     def keep_stopping(self) -> None:
-        """What stopping a job needs of this machine alone: the provider's
-        notice that the machine is going, and the kill once the grace is
-        over. Before the heartbeat and whatever it answers (GPU-466): both
+        """What stopping a job needs of this machine alone: the kill once
+        the grace is over. Before the heartbeat and whatever it answers (GPU-466): both
         waited on a backend that answered, so with the backend down a job that
         ignored its interrupt was never killed."""
         running = self.current
