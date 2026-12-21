@@ -137,21 +137,6 @@ kill reaches them through torchrun's process tree, read just before, and
 with a job user of its own every process of that user goes too, what left
 the tree included.
 
-**A bucket without keys (GPU-331).** A job's storage on AWS may come with a
-region and no keys: the node's instance role writes the bucket, and the run is
-given no ``MOONCLIP_S3_*`` for Moonclip (0.3.2 or later) to find the role
-instead. Without a region it is refused as a bucket whose keys went missing.
-
-**A spot node taken back (GPU-331).** At start the agent asks the metadata
-service (``AWS_EC2_METADATA_SERVICE_ENDPOINT``, else the link-local address)
-once, with a second to answer; where nothing does, as anywhere but on EC2, it
-asks no more. Otherwise it asks every five seconds for the spot interruption
-notice, and on one it stops the running job as a cancel does, so that Ravex
-writes its last checkpoint in the two minutes left, and takes no further job.
-It reports the job as ``interrupted`` and not ``failed``, for a backend that
-carries a run on from a machine taken back; one that does not know the state
-refuses it, and the job is then reported ``failed``.
-
 **A node the backend no longer answers (GPU-365).** Budgets and idle nodes
 are the backend's to enforce: its reaper gives a machine back. With the
 backend down nobody does, and a customer's GPUs would stay on, billed to
@@ -233,7 +218,6 @@ import signal
 import socket
 import subprocess
 import sys
-import threading
 import time
 import tomllib
 import urllib.error
@@ -260,14 +244,13 @@ REPORT_SECONDS = 4.0
 STOP_GRACE_SECONDS = 30 * 60.0
 
 #: Why a job was told to stop, as the log says it and, for the first, as the
-#: failure's message does: a cancel on the backend, and a notice that the
-#: provider takes the machine back.
+#: failure's message does: a cancel on the backend.
 CANCELLED = "cancelled by the backend"
-RECLAIMED = "the provider is reclaiming this machine"
 
-#: The state reported for a job stopped by that notice. A backend that carries
-#: runs on from an interrupted machine does so on this word; one that does not
-#: know it refuses it with a 4xx, and the report is made again as a failure.
+#: The state reported for a job whose machine was stopped. A backend that
+#: carries runs on from an interrupted machine does so on this word; one that
+#: does not know it refuses it with a 4xx, and the report is made again as a
+#: failure.
 INTERRUPTED = "interrupted"
 
 #: Why a job was told to stop when the backend had been silent for too long,
@@ -1224,18 +1207,13 @@ class Bucket:
     @classmethod
     def from_job(cls, table: Dict[str, Any]) -> "Bucket":
         """The bucket a backend handed with a job, keys included: that job's
-        store goes there instead of this agent's bucket.
-
-        Keys may be left out when the bucket is on AWS and names its region:
-        the node then has a role of its own that may write there, and the run
-        is given no key variables so that Moonclip takes the role's. Without a
-        region there is nothing to tell a bucket on AWS from a backend that
-        forgot the keys, and it is refused."""
+        store goes there instead of this agent's bucket. Without both keys it
+        is refused, as a backend that forgot them (GPU-637: no node has a role
+        of its own to write there with)."""
         kind = str(table.get("type") or "s3")
         if kind not in ("s3", "r2") or not table.get("bucket"):
             raise RuntimeError("the job's storage is not a bucket this agent can use")
-        keyed = bool(table.get("access_key") and table.get("secret_key"))
-        if not keyed and (table.get("access_key") or table.get("secret_key") or not table.get("region")):
+        if not (table.get("access_key") and table.get("secret_key")):
             raise RuntimeError("the job's storage came without its keys")
         return cls(
             type=kind,
@@ -1244,9 +1222,9 @@ class Bucket:
             endpoint=table.get("endpoint"),
             region=table.get("region"),
             path_style=bool(table.get("path_style")),
-            access_key=str(table["access_key"]) if keyed else None,
-            secret_key=str(table["secret_key"]) if keyed else None,
-            session_token=str(table["session_token"]) if keyed and table.get("session_token") else None,
+            access_key=str(table["access_key"]),
+            secret_key=str(table["secret_key"]),
+            session_token=str(table["session_token"]) if table.get("session_token") else None,
         )
 
     @classmethod
@@ -1304,84 +1282,6 @@ class Bucket:
             if self.session_token:
                 env["MOONCLIP_S3_SESSION_TOKEN"] = self.session_token
         return env
-
-
-# ─── the spot interruption notice ───────────────────────────────────
-
-
-class SpotWatcher:
-    """Tells the agent that AWS is taking this machine back.
-
-    A spot instance gets a notice two minutes before it is terminated, on the
-    metadata service (IMDSv2) at ``spot/instance-action``; it answers 404
-    until then. Two minutes is enough for a run that is told to stop to write
-    its last checkpoint, and not for one that finds out when the machine goes.
-
-    ``start`` asks once, with a one-second timeout, and where nothing answers
-    - any machine that is not on EC2 - the watcher stays off and costs the
-    start nothing. Otherwise a daemon thread asks again every ``poll_seconds``
-    and calls ``on_notice`` once. The thread does nothing else: what to stop,
-    and how, is the agent's.
-    """
-
-    def __init__(self, on_notice: Any, poll_seconds: float = 5.0, timeout: float = 1.0) -> None:
-        self.on_notice = on_notice
-        self.poll_seconds = poll_seconds
-        self.timeout = timeout
-        # The variable the AWS SDKs read too, which is also how a test or an
-        # emulator stands in for the address that exists only on EC2.
-        self.endpoint = (os.environ.get("AWS_EC2_METADATA_SERVICE_ENDPOINT") or "http://169.254.169.254").rstrip("/")
-        self.thread: Optional[threading.Thread] = None
-
-    def notice(self) -> bool:
-        """Whether a notice is posted. An OSError, a refused or unanswered
-        request, means the service is not there to ask."""
-        # A token each time: it is two requests to a local address, and one
-        # that expired or was lost in a restart of the service cannot go wrong.
-        token = urllib.request.Request(
-            self.endpoint + "/latest/api/token",
-            method="PUT",
-            headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"},
-        )
-        with urllib.request.urlopen(token, timeout=self.timeout) as answer:
-            session = answer.read().decode("ascii", "replace").strip()
-        action = urllib.request.Request(
-            self.endpoint + "/latest/meta-data/spot/instance-action",
-            headers={"X-aws-ec2-metadata-token": session},
-        )
-        try:
-            with urllib.request.urlopen(action, timeout=self.timeout):
-                return True
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                return False
-            raise
-
-    def start(self) -> bool:
-        """Probe once; True if the watcher is running."""
-        try:
-            posted = self.notice()
-        except (OSError, ValueError):
-            return False
-        if posted:
-            self.on_notice()
-            return True
-        self.thread = threading.Thread(target=self._poll, name="spot-watcher", daemon=True)
-        self.thread.start()
-        return True
-
-    def _poll(self) -> None:
-        while True:
-            time.sleep(self.poll_seconds)
-            try:
-                posted = self.notice()
-            except (OSError, ValueError):
-                # A service that answered at start and misses a beat is not
-                # one that has stopped: ask again.
-                continue
-            if posted:
-                self.on_notice()
-                return
 
 
 # ─── the backend ────────────────────────────────────────────────────
@@ -2398,20 +2298,14 @@ class Agent:
         #: What is wrong with this machine, when its GPUs failed the check:
         #: said in every heartbeat, and no job is taken while it stands.
         self.fault: Optional[str] = None
-        #: Set, from the spot watcher's thread, when AWS has said it takes this
-        #: machine back. An event and not a call into the job: the main loop
-        #: is the only one that touches the process.
-        self.reclaimed = threading.Event()
         #: Whether the jobs an earlier start of this agent left running have
         #: been closed; none is taken before, or its own would be among them.
         self.reconciled = False
-        self.spot: Optional[SpotWatcher] = None
         #: The user jobs run as, when not this agent's (GPU-530).
         self.identity = job_identity(config)
 
     def takes_jobs(self) -> bool:
-        """Whether to claim a job: not with a fault, and not on a machine
-        that is about to go, where it would start work to lose.
+        """Whether to claim a job: not with a fault.
 
         With a job user of its own, not while what a finished job left -
         ``ravex ship``, its kernels' push - still runs as that user either
@@ -2422,17 +2316,7 @@ class Agent:
             self.shipping is not None or any(process.poll() is None for process in self.pushing)
         ):
             return False
-        return self.fault is None and not self.reclaimed.is_set() and self.reconciled
-
-    def start_spot_watch(self) -> None:
-        self.spot = SpotWatcher(self.on_spot_notice)
-        if self.spot.start():
-            log("watching for a spot interruption notice")
-
-    def on_spot_notice(self) -> None:
-        if not self.reclaimed.is_set():
-            log("the provider will reclaim this machine soon")
-            self.reclaimed.set()
+        return self.fault is None and self.reconciled
 
     @staticmethod
     def _after_failure(exc: BaseException, every: float) -> float:
@@ -2686,9 +2570,7 @@ class Agent:
                 output.done = True
             self.send_logs()
             self.current = None
-            if running.stop_requested_at is not None and running.stop_reason == RECLAIMED:
-                state, message = INTERRUPTED, "the provider reclaimed the machine"
-            elif running.stop_requested_at is not None:
+            if running.stop_requested_at is not None:
                 state, message = "failed", "stopped on request"
             elif code == 0:
                 state, message = "finished", None
@@ -2720,11 +2602,6 @@ class Agent:
                 if pushing is not None:
                     self.pushing.append(pushing)
             return
-        if self.reclaimed.is_set() and running.stop_requested_at is None:
-            # The same interruption as a cancel, so that Ravex writes its last
-            # checkpoint in the time the notice leaves.
-            running.stop(RECLAIMED)
-            return
         if running.stop_requested_at is not None:
             running.stop()
             return
@@ -2748,15 +2625,12 @@ class Agent:
         """What stopping a job needs of this machine alone: the provider's
         notice that the machine is going, and the kill once the grace is
         over. Before the heartbeat and whatever it answers (GPU-466): both
-        waited on a backend that answered, so with the backend down a spot
-        notice stopped nothing, and a job that ignored its interrupt was
-        never killed."""
+        waited on a backend that answered, so with the backend down a job that
+        ignored its interrupt was never killed."""
         running = self.current
         if running is None or running.process.poll() is not None:
             return
-        if self.reclaimed.is_set() and running.stop_requested_at is None:
-            running.stop(RECLAIMED)
-        elif running.stop_requested_at is not None:
+        if running.stop_requested_at is not None:
             running.stop(running.stop_reason)
 
     def stop_job(self, reason: str) -> None:
@@ -2972,7 +2846,6 @@ class Agent:
         if self.identity is not None:
             self.seal_runs()
         self.reconcile()
-        self.start_spot_watch()
         polled = 0.0
         #: How long until the next poll: POLL_SECONDS while the backend
         #: answers, longer each time it does not.

@@ -156,7 +156,7 @@ def test_the_loop_gives_up_once_the_backend_has_been_silent(monkeypatch, refusal
     refused is never heard again, and gives its machine back too."""
     agent = _agent()
     agent.backend.heard_at = time.monotonic() - 31 * 60
-    for name in ("reconcile", "start_spot_watch", "send_logs", "ship", "take"):
+    for name in ("reconcile", "send_logs", "ship", "take"):
         monkeypatch.setattr(agent, name, lambda: None)
 
     def beat():
@@ -451,8 +451,8 @@ def test_a_machine_is_busy_until_its_last_job_s_output_has_arrived(tmp_path):
 
 
 def test_a_stop_goes_on_without_the_backend():
-    """The spot notice and the kill after the grace waited on a heartbeat
-    that was answered (GPU-466)."""
+    """The kill after the grace waited on a heartbeat that was answered
+    (GPU-466)."""
     agent = _agent()
     stops = []
 
@@ -468,10 +468,9 @@ def test_a_stop_goes_on_without_the_backend():
     agent.current = Job()
     agent.keep_stopping()
     assert stops == []
-    agent.reclaimed.set()
+    agent.current.stop_requested_at = 1.0
     agent.keep_stopping()
-    agent.keep_stopping()
-    assert stops == [smith.RECLAIMED, smith.CANCELLED]
+    assert stops == [smith.CANCELLED]
 
 
 def test_the_end_of_a_job_is_said_again_through_a_backend_that_is_failing(monkeypatch):
@@ -588,7 +587,7 @@ def test_a_refused_heartbeat_still_watches_the_job_but_takes_none(monkeypatch):
     agent = _agent(0)
     agent.current = object()
     watched, taken = [], []
-    for name in ("reconcile", "start_spot_watch", "send_logs", "ship", "keep_stopping"):
+    for name in ("reconcile", "send_logs", "ship", "keep_stopping"):
         monkeypatch.setattr(agent, name, lambda: None)
 
     def beat():

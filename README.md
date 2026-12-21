@@ -187,14 +187,7 @@ On a node, what differs between machines comes from the environment:
 (what the machine costs an hour, handed to the job as `RAVEX_PRICE_PER_HOUR`
 for its cost per token), and the
 bucket's `MOONCLIP_S3_ACCESS_KEY` / `MOONCLIP_S3_SECRET_KEY`, which Moonclip
-reads itself. A job's storage on AWS may come with a region and no keys: the
-node's instance role writes the bucket (Moonclip 0.3.2 or later), and the run is
-given no `MOONCLIP_S3_*`.
-On EC2, smith also watches the metadata service for a spot interruption notice
-(`AWS_EC2_METADATA_SERVICE_ENDPOINT`, else `169.254.169.254`): it is asked once at
-start and, where nothing answers, never again; on a notice the running job is
-stopped as a cancel does, so Ravex writes its last checkpoint, and no further job
-is taken. The job is reported with state `interrupted`, for a backend that carries runs on from a machine taken back.
+reads itself.
 `SMITH_ALONE_MINUTES` (30 in the GPU image, off unless set elsewhere): after
 that long without an answer from the backend - nothing, only 5xx, or only
 401 or 403, its token refused - the
