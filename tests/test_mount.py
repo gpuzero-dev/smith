@@ -164,9 +164,11 @@ def test_every_file_the_job_wrote_is_synced_before_the_unmount(tool, tmp_path, m
         synced.append(os.path.relpath(os.readlink("/proc/self/fd/%d" % descriptor), data))
 
     monkeypatch.setattr(smith.os, "fsync", fsync)
+    process = mounted.process
     assert mounted.close(10) is None
     assert sorted(synced) == ["b", "new/deep/a", "new/moved", "old/appended"]
-    assert not tool.up.exists() and mounted.process.poll() == 0
+    # It ended by itself, with all it had to upload: it was not killed.
+    assert not tool.up.exists() and process.poll() == 0
 
 
 @posix
@@ -234,7 +236,7 @@ def _ended(problem, code=0, stopped=False):
         stop_requested_at=time.monotonic() if stopped else None, stop_reason=smith.CANCELLED,
         serve_when_ready=lambda: None, kill=lambda: done.append("kill"), close=lambda: None, fault=lambda: None,
         rendezvous=None, outputs=[], tail=lambda: "Traceback", python=lambda: None, mid_push=None,
-        push_caches=lambda _config: None, unmount=lambda: done.append("unmount") or problem,
+        push_caches=lambda _config: None, unmount=lambda: done.append("unmount") or problem, hurry=lambda: None,
     )
     agent.beat = lambda: None
     agent._report_until_heard = lambda _id, state, message, _run: done.append((state, message))
@@ -264,7 +266,9 @@ def test_the_agent_is_heard_while_a_long_unmount_goes_on(monkeypatch):
     agent = _agent()
     heard = threading.Event()
     agent.beat = heard.set
-    running = types.SimpleNamespace(mount=object(), unmount=lambda: None if heard.wait(10) else "never heard")
+    agent.report = lambda *_args, **_kwargs: {}
+    running = types.SimpleNamespace(id=7, run_id="abc", mount=object(), hurry=lambda: None,
+                                    unmount=lambda: None if heard.wait(10) else "never heard")
     assert agent._unmount(running) is None
 
 
@@ -275,6 +279,7 @@ def test_the_second_to_ask_for_the_unmount_waits_for_the_first():
     running = smith.Running.__new__(smith.Running)
     running._unmounting, running.unmount_problem, running.rendezvous = threading.Lock(), None, None
     running.identity, running.stop_requested_at, running.hidden, running.id = None, None, {"K": "SECRET"}, 7
+    running.unmounted = False
     running.mounted = types.SimpleNamespace(close=lambda _s: closed.append(1) or time.sleep(0.2) or "lost SECRET")
     first = threading.Thread(target=running.unmount)
     first.start()
@@ -298,6 +303,7 @@ def test_a_job_that_ignores_the_stop_is_killed_at_the_configured_grace(tmp_path)
         time.sleep(0.05)
     ended = []
     running.mount = object()
+    running.hurry = lambda: None
     running.unmount = lambda: ended.append(running.process.poll())
     agent = _agent()
     agent.beat = lambda: None
@@ -306,3 +312,219 @@ def test_a_job_that_ignores_the_stop_is_killed_at_the_configured_grace(tmp_path)
     agent.stop_job(smith.CANCELLED)
     assert time.monotonic() - since < 30
     assert ended == [-9], "unmounted before the job was dead"
+
+
+@posix
+def test_the_folder_is_made_without_the_agents_environment(tool, monkeypatch):
+    """Made as the job's user, whose other processes can read its environment."""
+    monkeypatch.setenv("SMITH_TOKEN", "agent-token")
+    made_with = []
+    real = subprocess.run
+    monkeypatch.setattr(smith.subprocess, "run", lambda command, **kwargs: made_with.append(
+        kwargs.get("env")) if command[0] == "mkdir" else real(command, **kwargs))
+    mounted = smith.Mounted(smith.Bucket.from_job(STORAGE), smith.Mount("data", str(tool.data), "tokens"), (1, 1),
+                            tool.log)
+    assert [sorted(env) for env in made_with] == [["PATH"]]
+    mounted.close(10)
+
+
+@posix
+def test_the_look_at_what_was_removed_is_within_the_time_given(tool, monkeypatch):
+    """A second mount that hangs had 30 seconds of its own after the limit,
+    which the machine being taken away does not wait."""
+    tool.data.mkdir()
+    (tool.data / "gone").write_text("x")
+    mounted = _mounted(tool)
+    (tool.data / "gone").unlink()
+    (tool.folder / "next").write_text("#!/bin/sh\nexec sleep 300\n")
+    (tool.folder / "next").chmod(0o755)
+    (tool.folder / "next").rename(tool.folder / "tigrisfs")
+    since = time.monotonic()
+    assert "did not come up" in mounted.close(2)
+    assert time.monotonic() - since < 5 and mounted.process.poll() is not None
+
+
+@posix
+@pytest.mark.parametrize("gone", [False, True])
+def test_a_stop_brings_the_end_of_an_unmount_forward(tool, gone):
+    (tool.folder / "fusermount3").write_text("#!/bin/sh\nexit 1\n")
+    tool.data.mkdir()
+    (tool.data / "gone").write_text("x")
+    mounted = _mounted(tool)
+    if gone:
+        (tool.data / "gone").unlink()
+    threading.Timer(0.3, lambda: mounted.hurry(0.5)).start()
+    since = time.monotonic()
+    assert mounted.close(600)
+    assert time.monotonic() - since < 10 and mounted.process.poll() is not None
+
+
+def test_processes_that_survive_the_kill_are_said(monkeypatch):
+    """What still holds a file can still write it, after it was synced."""
+    running = smith.Running.__new__(smith.Running)
+    running._unmounting, running.unmount_problem, running.rendezvous = threading.Lock(), None, None
+    running.identity, running.stop_requested_at, running.hidden, running.id = (1, 1), None, {}, 7
+    running.unmounted = False
+    running.mounted = types.SimpleNamespace(close=lambda _s: None)
+    monkeypatch.setattr(smith, "KILL_SECONDS", 0.0)
+    monkeypatch.setattr(smith, "kill_user", lambda *_args: False)
+    assert "could not be killed" in running.unmount()
+
+
+def _starting(monkeypatch, start, answer=None):
+    """An agent given a job with a mount, whose start is ``start(stop)``."""
+    agent = _agent()
+    said, beats = [], []
+
+    def call(method, path, body=None):
+        if path.endswith("/claim"):
+            return {"id": 7, "mount": MOUNT}
+        if path.endswith("/heartbeat"):
+            beats.append(body["job_id"])
+        else:
+            said.append((body["state"], body.get("message")))
+            return answer or {}
+
+    monkeypatch.setattr(agent.backend, "call", call)
+    monkeypatch.setattr(smith, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(smith, "Running", lambda _job, _config, stop: start(stop))
+    return agent, said, beats
+
+
+def test_the_job_is_named_while_its_folder_is_being_mounted(monkeypatch):
+    """A big folder takes minutes to list, and a job claimed and never named
+    is one a backend hands to somebody else."""
+    ready = threading.Event()
+
+    def start(_stop):
+        assert ready.wait(10)
+        raise RuntimeError("no")
+
+    agent, said, beats = _starting(monkeypatch, start)
+    real = agent.beat
+    agent.beat = lambda: (real(), len(beats) >= 3 and ready.set())
+    agent.take()
+    assert set(beats) == {7} and said[0] == ("running", None)
+    assert said[-1][0] == "failed" and agent.holding() is None
+
+
+def test_a_cancel_is_heard_while_the_folder_is_being_mounted(monkeypatch):
+    def start(stop):
+        assert stop.wait(10), "the cancel was not heard"
+        raise RuntimeError("the mount was ended")
+
+    agent, said, _beats = _starting(monkeypatch, start, {"state": "cancelled"})
+    agent.take()
+    assert said[-1] == ("failed", "stopped on request") and agent.current is None
+
+
+def test_a_job_whose_machine_is_stopped_while_mounting_is_said_interrupted(monkeypatch):
+    ended = []
+
+    def start(stop):
+        assert stop.wait(10), "the mount was left there"
+        ended.append(1)
+        raise RuntimeError("the mount was ended")
+
+    agent, said, _beats = _starting(monkeypatch, start)
+
+    def beat():
+        agent.beat = lambda: None
+        raise smith.Terminated()
+
+    agent.beat = beat
+    with pytest.raises(smith.Terminated):
+        agent.take()
+    assert ended == [1], "it did not wait for the mount to be cleaned up"
+    agent.stop_job(smith.CANCELLED)
+    del said[:]
+    agent.tell_stopped()
+    assert said == [("interrupted", "the machine running it was stopped")]
+
+
+@posix
+def test_a_mount_that_is_abandoned_is_cleaned_up_at_once(tool):
+    (tool.folder / "tigrisfs").write_text("#!/bin/sh\nexec sleep 300\n")
+    stop = threading.Event()
+    threading.Timer(0.3, stop.set).start()
+    since = time.monotonic()
+    with pytest.raises(RuntimeError):
+        smith.Mounted(smith.Bucket.from_job(STORAGE), smith.Mount("data", str(tool.data), ""), (1, 1), tool.log, stop)
+    assert time.monotonic() - since < 5
+
+
+@pytest.mark.parametrize("code, problem, said", [
+    (0, None, ("finished", None)),
+    (0, "lost x", ("failed", "lost x")),
+    (3, None, ("failed", "exit code 3\nTraceback")),
+])
+def test_a_stop_during_the_unmount_reports_how_the_job_really_ended(monkeypatch, code, problem, said):
+    """The job had ended by itself: said interrupted, one whose files are all
+    saved would be run again."""
+    monkeypatch.setattr(smith, "POLL_SECONDS", 0.01)
+    agent = _agent()
+    hurried = threading.Event()
+    agent.current = types.SimpleNamespace(
+        id=7, run_id="abc", mount=object(), process=types.SimpleNamespace(poll=lambda: code),
+        stop_requested_at=None, serve_when_ready=lambda: None, kill=lambda: None, close=lambda: None,
+        fault=lambda: None, rendezvous=None, outputs=[], tail=lambda: "Traceback", hurry=hurried.set,
+        stop=lambda _reason: pytest.fail("a job that is over was stopped"),
+        unmount=lambda: problem if hurried.wait(10) else "its time was not cut short")
+
+    def beat():
+        agent.beat = lambda: None
+        raise smith.Terminated()
+
+    agent.beat = beat
+    with pytest.raises(smith.Terminated):
+        agent.watch()
+    reported = []
+    agent.report = lambda _id, state, message, _run: reported.append((state, message))
+    agent.stop_job(smith.CANCELLED)
+    agent.tell_stopped()
+    assert reported == [said]
+
+
+def test_an_end_that_was_being_reported_is_said_once_more_at_a_stop():
+    agent = _agent()
+
+    def report(*_args):
+        raise smith.Terminated()
+
+    agent.report = report
+    with pytest.raises(smith.Terminated):
+        agent._report_until_heard(7, "finished", None, "abc")
+    reported = []
+    agent.report = lambda *args: reported.append(args)
+    agent.stop_job(smith.CANCELLED)
+    agent.tell_stopped()
+    assert reported == [(7, "finished", None, "abc")]
+
+
+def test_a_job_the_kill_cannot_end_is_freed_from_its_mount(monkeypatch):
+    """A process waiting for the bucket does not die before it is answered,
+    and with the bucket out of reach that is never: the tool goes, and with
+    it the wait."""
+    now = [1000.0]
+    monkeypatch.setattr(smith.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(smith.os, "killpg", lambda *_args: None, raising=False)
+    monkeypatch.setattr(smith.os, "kill", lambda *_args: None)
+    done = []
+    job = types.SimpleNamespace(
+        id=7, process=types.SimpleNamespace(poll=lambda: None, pid=1), stop_requested_at=None, stop_reason=None,
+        stop_grace=5.0, kill=lambda: done.append("kill"),
+        mounted=types.SimpleNamespace(release=lambda: done.append("release")))
+    smith.Running.stop(job)
+    now[0] += 6
+    smith.Running.stop(job)
+    assert done == ["kill"], "a job is given time to die with its last upload"
+    now[0] += smith.KILL_SECONDS
+    smith.Running.stop(job)
+    assert done == ["kill", "kill", "release"]
+
+
+@posix
+def test_a_mount_ended_to_free_its_job_is_said(tool):
+    mounted = _mounted(tool)
+    mounted.release()
+    assert "did not answer" in mounted.close(10)

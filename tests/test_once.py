@@ -106,13 +106,37 @@ def test_once_does_not_wait_for_ever_on_what_cannot_be_sent(monkeypatch):
     assert agent.over()
 
 
-def test_once_does_not_wait_on_a_job_that_was_no_run():
+def test_once_leaves_though_the_end_of_its_job_is_never_heard(monkeypatch):
+    """With the backend away, the end was said again for ever, and the
+    machine paid for as long."""
+    agent, _said = _agent(monkeypatch, [{"id": 7}])
+    clock = [1000.0]
+    monkeypatch.setattr(smith.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(smith.time, "sleep", lambda _s: clock.__setitem__(0, clock[0] + 5))
+
+    def refuse(_job, _config):
+        raise RuntimeError("no")
+
+    tried = []
+
+    def report(*args, **_kwargs):
+        tried.append(args[1])
+        raise smith.Unreachable("down")
+
+    monkeypatch.setattr(smith, "Running", refuse)
+    agent.report = report
+    assert agent.run() is None
+    assert 2 < len(tried) and clock[0] < 1000 + smith.ONCE_LEAVE_SECONDS + 60
+
+
+def test_once_does_not_wait_on_a_job_that_was_no_run(capsys):
     """`ravex ship` says 2 of a store no run was written in, every time."""
     agent = smith.Agent(_config(once=True))
     agent.to_ship["store"], agent.ship_python["store"], agent.ship_token["store"] = 0.0, "python", "t"
     agent.took, agent.shipping = True, ("store", types.SimpleNamespace(poll=lambda: 2), True)
     agent.ship()
     assert not agent.to_ship and agent.over()
+    assert "store holds no run" in capsys.readouterr().out
 
 
 def test_without_once_the_next_job_is_taken(tmp_path, monkeypatch):
@@ -132,7 +156,7 @@ def test_once_told_to_stop_unmounts_before_it_exits(monkeypatch):
     agent.beat = lambda: None
     agent.current = types.SimpleNamespace(
         id=7, run_id="abc", mount=object(), outputs=[], rendezvous=None,
-        process=types.SimpleNamespace(poll=lambda: next(exits, 143)), stop=lambda reason: done.append("stop"),
+        process=types.SimpleNamespace(poll=lambda: next(exits, 143)), hurry=lambda: None, stop=lambda reason: done.append("stop"),
         close=lambda: None, unmount=lambda: done.append("unmount") or "lost x")
     agent.report = lambda _id, state, message, _run: done.append((state, message))
 

@@ -88,13 +88,15 @@ since the job started, unmounts, and waits for the tool to exit; where a file
 of before is no longer there, it mounts the folder once more to see that the
 bucket has let it go. Whatever goes wrong fails the job, naming the file; a
 job that had failed or was stopped is unmounted the same way and keeps its
-own reason, with that one after it.
+own reason, with that one after it. Mounting and unmounting can take minutes:
+this agent is heard all the while, naming the job, and a stop cuts them short.
 
 **One job, and out.** With ``once`` (``SMITH_ONCE=1``) this agent takes one
 job and exits with 0 when it is over, however the job ended, for a machine
 started for that job and given back when its process ends. It leaves once the
 job's end is reported, its output sent and ``ravex ship`` done, or
-:data:`ONCE_LEAVE_SECONDS` after the job if the backend does not take them;
+:data:`ONCE_LEAVE_SECONDS` after the job if the backend does not take them,
+its end included;
 a rendezvous it serves goes with it. Until it is given a job it asks as
 always.
 
@@ -237,6 +239,7 @@ does without adding to it. Python 3.11 or newer, for ``tomllib``.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import http.client
 import json
 import os
@@ -256,7 +259,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 #: Seconds between two polls of the queue, and between two heartbeats.
 POLL_SECONDS = 2.0
@@ -325,13 +328,18 @@ MOUNT_LIST_SECONDS = 300.0
 
 #: How long the job's files may take to reach the bucket once it is over. The
 #: tool holds at most about half a gigabyte not uploaded yet, so this is for
-#: a slow link. A job that was stopped gets less: whoever stopped the machine
-#: may take it away five minutes later, and the end still has to be reported.
+#: a slow link. From a stop on it gets less: whoever stopped the machine may
+#: take it away five minutes later, and the end still has to be reported.
 UNMOUNT_SECONDS = 600.0
 UNMOUNT_STOPPED_SECONDS = 140.0
 
+#: How long the processes a job left may take to die before its files are
+#: synced, and the job itself before its mount is ended under it: one killed
+#: while the tool uploads for it goes when that is over.
+KILL_SECONDS = 30.0
+
 #: How long an agent that runs one job waits, once it is over, for the
-#: backend to take its output and its metrics.
+#: backend to take its end, its output and its metrics.
 ONCE_LEAVE_SECONDS = 300.0
 
 #: The image this agent runs in, as the build that made it named it
@@ -1179,7 +1187,7 @@ def descendants(pid: int) -> List[int]:
     return found
 
 
-def kill_user(identity: Optional[Tuple[int, int]], spare: Tuple[int, ...] = ()) -> None:
+def kill_user(identity: Optional[Tuple[int, int]], spare: Tuple[int, ...] = ()) -> bool:
     """Kill every process of the job's user but those in the sessions
     ``spare`` names (GPU-530). What a ``killpg`` of the job's group does not
     reach: torchrun starts each rank in a session of its own, so its ranks
@@ -1192,9 +1200,10 @@ def kill_user(identity: Optional[Tuple[int, int]], spare: Tuple[int, ...] = ()) 
     Pass after pass until one finds nobody (GPU-619): a process that forked
     while a pass read ``/proc`` left a child the pass had already gone by.
     Bounded, so that a user whose processes cannot be killed does not hold
-    the agent; a zombie is dead already and not counted."""
+    the agent; a zombie is dead already and not counted. Whether nobody was
+    left at the last pass."""
     if identity is None:
-        return
+        return True
     for _ in range(KILL_PASSES):
         found = False
         for name in os.listdir("/proc"):
@@ -1211,8 +1220,9 @@ def kill_user(identity: Optional[Tuple[int, int]], spare: Tuple[int, ...] = ()) 
             except (OSError, StopIteration, ValueError, IndexError):
                 continue
         if not found:
-            return
+            return True
         time.sleep(0.05)
+    return False
 
 
 #: The passes :func:`kill_user` makes at most over ``/proc``.
@@ -1407,42 +1417,79 @@ class Mounted:
     """A folder of a job's bucket while it is mounted, and what was in it
     when the job started."""
 
-    def __init__(self, bucket: Bucket, mount: Mount, identity: Tuple[int, int], log_path: str) -> None:
+    def __init__(self, bucket: Bucket, mount: Mount, identity: Tuple[int, int], log_path: str,
+                 abandon: Optional[threading.Event] = None) -> None:
         self.command, self.env = mount_command(bucket, mount, identity)
         self.path = mount.path
         self.log_path = log_path
         self.process: Optional[subprocess.Popen] = None
+        #: When what is being done has to be over; the same from a stop, which
+        #: may come while it is being done; and what of that time is kept for
+        #: a last step.
+        self.deadline = self.stop_by = float("inf")
+        self.reserved = 0.0
+        self.released = False
         for name, there in ((MOUNT_TOOL, shutil.which(MOUNT_TOOL)), ("fusermount3", shutil.which("fusermount3")),
                             (FUSE_DEVICE, os.path.exists(FUSE_DEVICE))):
             if not there:
                 raise RuntimeError("the job asks for a folder of its bucket mounted, and this machine cannot mount "
                                    "one: it has no %s" % name)
         os.makedirs(self.path, exist_ok=True)
-        #: Ends the tool when a step takes too long. A sync or a listing that
-        #: waits for the bucket cannot be interrupted from here, and fails at
-        #: once when the tool is gone.
-        watchdog = self._watchdog(MOUNT_SECONDS + MOUNT_LIST_SECONDS)
         try:
-            self._open()
-            if mount.folder:
-                # As the job's user, whose folder it is: a link an earlier job
-                # left in the bucket is then followed with no more than its rights.
-                subprocess.run(["mkdir", "-p", "--", os.path.join(self.path, mount.folder)], check=True,
-                               stdin=subprocess.DEVNULL, **as_user(identity))
-            # shortcut: every name under the folder is listed before the job
-            # and after it, a minute or so for a million objects.
-            self.before = self.files()
-        except BaseException:
-            self._quietly_detach()
-            raise
-        finally:
-            watchdog.cancel()
+            with self._within(MOUNT_SECONDS + MOUNT_LIST_SECONDS, abandon):
+                try:
+                    self._open()
+                    if mount.folder:
+                        # As the job's user, whose folder it is: a link an
+                        # earlier job left in the bucket is then followed with
+                        # no more than its rights. And with nothing of this
+                        # agent's environment, which that user could read.
+                        subprocess.run(["mkdir", "-p", "--", os.path.join(self.path, mount.folder)], check=True,
+                                       env={"PATH": self.env["PATH"]}, stdin=subprocess.DEVNULL, **as_user(identity))
+                    # shortcut: every name under the folder is listed before the
+                    # job and after it, a minute or so for a million objects.
+                    self.before = self.files()
+                except BaseException:
+                    self._drop()
+                    raise
+        except OSError as exc:
+            raise RuntimeError("the mount at %s could not be read: %s" % (self.path, exc.strerror)) from None
 
-    def _watchdog(self, seconds: float) -> threading.Timer:
-        timer = threading.Timer(seconds, lambda: self.process is not None and self.process.kill())
-        timer.daemon = True
-        timer.start()
-        return timer
+    @contextlib.contextmanager
+    def _within(self, seconds: float, abandon: Optional[threading.Event] = None) -> Iterator[None]:
+        """Do what follows within ``seconds``, or until ``abandon`` is set,
+        by ending the tool then: a sync or a listing that waits for the bucket
+        cannot be interrupted from here, and fails at once with the tool gone.
+        Whichever process it is by then, since a last look starts another."""
+        self.deadline = time.monotonic() + seconds
+        done = threading.Event()
+
+        def watch() -> None:
+            while not done.wait(0.1):
+                if (self._late() or (abandon is not None and abandon.is_set())) and self.process is not None:
+                    self.process.kill()
+
+        threading.Thread(target=watch, daemon=True).start()
+        try:
+            yield
+        finally:
+            done.set()
+
+    def release(self) -> None:
+        """End the tool under a killed job that waits for the bucket: a
+        process does not die before such a wait is answered, and the tool
+        asks a bucket it cannot reach for ever."""
+        self.released = True
+        if self.process is not None:
+            self.process.kill()
+            self.process.wait()
+
+    def _late(self) -> bool:
+        return time.monotonic() >= min(self.deadline, self.stop_by) - self.reserved
+
+    def hurry(self, seconds: float) -> None:
+        """Have it unmounted within ``seconds`` from now, under way or not."""
+        self.stop_by = min(self.stop_by, time.monotonic() + seconds)
 
     def _open(self) -> None:
         """Start the tool, and wait for its mount to be there."""
@@ -1474,19 +1521,20 @@ class Mounted:
                     found[os.path.join(folder, name)] = (info.st_size, info.st_mtime_ns)
         return found
 
-    def _sync(self) -> List[str]:
-        """Have every file the job wrote in the bucket; the files of before
-        that are gone. By name as well as by size and time, because a file
-        that was only renamed keeps both.
+    def _sync(self, after: Dict[str, Tuple[int, int]]) -> None:
+        """Have every file the job wrote in the bucket. By name as well as by
+        size and time, because a file that was only renamed keeps both. Its
+        time cannot be put back by the job to hide a write: the tool takes a
+        ``utime`` and does nothing with it.
 
         A descriptor of this agent's covers what the job wrote through its
         own, closed or not, and the file's new name: the tool syncs the file
-        and not the descriptor (measured with tigrisfs 1.2.1)."""
-        after = self.files()
+        and not the descriptor (all measured with tigrisfs 1.2.1)."""
         for path, seen in after.items():
             if self.before.get(path) != seen:
                 try:
-                    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                    # Never waiting for a writer, were it a pipe by now.
+                    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                     try:
                         os.fsync(descriptor)
                     finally:
@@ -1495,76 +1543,75 @@ class Mounted:
                     # The first is enough: with the bucket out of reach each
                     # of the others would wait for its own timeout.
                     raise RuntimeError("%r did not reach the bucket: %s" % (path, exc.strerror)) from None
-        return [path for path in self.before if path not in after]
 
-    def _detach(self, deadline: float) -> None:
+    def _detach(self) -> None:
         """Unmount, and wait for the tool to exit: it goes on uploading after
-        the unmount has answered. Past the deadline it is ended, and its
-        place freed whoever still holds it."""
-        if self.process is None:
-            return
+        the unmount has answered. Late, it is ended, and its place freed
+        whoever still holds it."""
+        assert self.process is not None
         while True:
             done = subprocess.run(["fusermount3", "-u", self.path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                   stderr=subprocess.PIPE)
             if done.returncode == 0:
                 break
-            if self.process.poll() is not None or time.monotonic() >= deadline:
-                self.process.kill()
-                self.process.wait()
-                subprocess.run(["fusermount3", "-u", "-z", self.path], stdin=subprocess.DEVNULL,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if self.process.poll() is not None or self._late():
+                self._drop()
                 raise RuntimeError("it could not be unmounted: %s" % done.stderr.decode("utf-8", "replace").strip())
             time.sleep(0.2)
         code = self.process.wait()
         if code != 0:
             raise RuntimeError("the mount ended with exit code %d" % code)
 
+    def _drop(self) -> None:
+        """End the tool and free its place, whatever it had still to do."""
+        if self.process is not None:
+            self.process.kill()
+            self.process.wait()
+        subprocess.run(["fusermount3", "-u", "-z", self.path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+
     def close(self, seconds: float) -> Optional[str]:
         """Unmount with everything the job wrote in the bucket, within
-        ``seconds``; what went wrong otherwise, the first thing that did.
-        No process of the job's may be left to write there."""
+        ``seconds``, or sooner if hurried; what went wrong otherwise, the
+        first thing that did. No process of the job's may be left to write
+        there."""
         assert self.process is not None
         if self.process.poll() is not None:
             code = self.process.poll()
-            self._quietly_detach()
+            self._drop()
+            if self.released:
+                return "the bucket did not answer, and the mount was ended for the job to stop"
             return "the mount ended by itself during the job, with exit code %d" % code
-        deadline = time.monotonic() + seconds
-        watchdog = self._watchdog(seconds)
-        try:
+        with self._within(seconds):
             try:
-                gone = self._sync()
-            except BaseException:
-                self._quietly_detach(deadline)
-                raise
-            self._detach(deadline)
-            watchdog.cancel()
-            if gone:
-                # Nothing is left to sync of a file that was removed, or of
-                # the old name of one that was renamed, and the tool drops a
-                # removal the bucket did not take without an error.
-                watchdog = self._watchdog(max(deadline - time.monotonic(), MOUNT_SECONDS))
                 try:
-                    self._open()
-                    now = self.files()
+                    after = self.files()
+                    gone = [path for path in self.before if path not in after]
+                    if gone:
+                        self.reserved = min(MOUNT_SECONDS, seconds / 4)
+                    self._sync(after)
+                except (OSError, RuntimeError):
+                    # The other files still get to the bucket, if there is time.
+                    with contextlib.suppress(OSError, RuntimeError):
+                        self._detach()
+                    raise
+                self._detach()
+                if gone:
+                    # Nothing is left to sync of a file that was removed, or of
+                    # the old name of one that was renamed, and the tool drops a
+                    # removal the bucket did not take without an error.
+                    self.reserved = 0.0
+                    try:
+                        self._open()
+                        now = self.files()
+                    finally:
+                        self._drop()
                     back = [path for path in gone if path in now]
-                finally:
-                    self._quietly_detach(deadline)
-                if back:
-                    return "%r was removed, and is still in the bucket" % back[0]
-            return None
-        except (OSError, RuntimeError) as exc:
-            if time.monotonic() >= deadline:
-                return "%s (given up after %.0f seconds)" % (exc, seconds)
-            return str(exc)
-        finally:
-            watchdog.cancel()
-
-    def _quietly_detach(self, deadline: float = 0.0) -> None:
-        """Unmount after a failure, whose reason is the one to say."""
-        try:
-            self._detach(deadline)
-        except (OSError, RuntimeError) as exc:
-            log("%s: %s" % (self.path, exc))
+                    if back:
+                        return "%r was removed, and is still in the bucket" % back[0]
+                return None
+            except (OSError, RuntimeError) as exc:
+                return "%s%s" % (exc, " (there was no more time)" if self._late() else "")
 
 
 # ─── the backend ────────────────────────────────────────────────────
@@ -1910,7 +1957,9 @@ NEVER_TAKEN = (400, 404, 410, 413, 422)
 class Running:
     """A job this agent started, and the process carrying it out."""
 
-    def __init__(self, job: Dict[str, Any], config: Config) -> None:
+    def __init__(self, job: Dict[str, Any], config: Config, abandon: Optional[threading.Event] = None) -> None:
+        #: Set while its folder is being mounted, for the start to be given up.
+        self.abandon = abandon
         #: The rendezvous this agent serves for the run, if it hosts it.
         self.rendezvous: Optional[subprocess.Popen] = None
         #: The port it serves the run's rendezvous on once its environment is
@@ -1921,6 +1970,7 @@ class Running:
         self.mount: Optional[Mount] = None
         self.mounted: Optional[Mounted] = None
         self.unmount_problem: Optional[str] = None
+        self.unmounted = False
         self._unmounting = threading.Lock()
         try:
             self._start(job, config)
@@ -2295,7 +2345,9 @@ class Running:
         if self.mount is not None:
             assert own is not None and self.identity is not None
             self.mounted = Mounted(own, self.mount, self.identity,
-                                   os.path.join(logs, "job-%d.mount.log" % self.id))
+                                   os.path.join(logs, "job-%d.mount.log" % self.id), self.abandon)
+            if self.abandon is not None and self.abandon.is_set():
+                raise RuntimeError("stopped while its folder was being mounted")
         # Opened last, and closed when the start fails (GPU-619): a job that
         # could not start left its log open in the agent for good.
         self._log = open(self.log_path, "ab")
@@ -2436,6 +2488,9 @@ class Running:
         elif now - self.stop_requested_at > self.stop_grace and self.process.poll() is None:
             log("job %d did not stop within %.0fs; killing it" % (self.id, self.stop_grace))
             self.kill()
+            mounted = getattr(self, "mounted", None)
+            if mounted is not None and now - self.stop_requested_at > self.stop_grace + KILL_SECONDS:
+                mounted.release()
 
     def kill(self) -> None:
         """Kill the job's whole process group, as the interrupt went to it:
@@ -2469,15 +2524,21 @@ class Running:
         None, or why not all of it may be there. Once: whoever asks while it
         is going on waits for it, and has the same answer."""
         with self._unmounting:
-            if self.mounted is not None:
-                mounted, self.mounted = self.mounted, None
+            if self.mounted is not None and not self.unmounted:
+                self.unmounted = True
+                if self.stop_requested_at is not None:
+                    self.hurry()
                 try:
                     # Whatever the job left behind could still be writing, and
                     # a file held open keeps the folder from being unmounted.
-                    rendezvous = self.rendezvous
-                    kill_user(self.identity, (rendezvous.pid,) if rendezvous is not None else ())
-                    problem = mounted.close(UNMOUNT_SECONDS if self.stop_requested_at is None
-                                            else UNMOUNT_STOPPED_SECONDS)
+                    spare = (self.rendezvous.pid,) if self.rendezvous is not None else ()
+                    until = time.monotonic() + KILL_SECONDS
+                    dead = kill_user(self.identity, spare)
+                    while not dead and time.monotonic() < until:
+                        dead = kill_user(self.identity, spare)
+                    problem = self.mounted.close(UNMOUNT_SECONDS)
+                    if not dead and not problem:
+                        problem = "processes the job left could not be killed, and may have written after the last sync"
                 except Exception as exc:
                     problem = str(exc)
                 if problem:
@@ -2485,6 +2546,12 @@ class Running:
                         problem, self.hidden)
                     log("job %d: %s" % (self.id, self.unmount_problem))
             return self.unmount_problem
+
+    def hurry(self) -> None:
+        """Have the job's folder unmounted sooner, also when that is already
+        going on: the machine may be about to go."""
+        if self.mounted is not None:
+            self.mounted.hurry(UNMOUNT_STOPPED_SECONDS)
 
     def tail(self, lines: int = 6) -> str:
         """The end of the output: on a failure, usually the line that says why.
@@ -2635,6 +2702,11 @@ class Agent:
         #: once that is over, when it leaves whatever is still to be sent.
         self.took = False
         self.leave_by: Optional[float] = None
+        #: The job it was given and has not started yet, and the end of one
+        #: that is being reported: what a stop of the machine still has to
+        #: say when neither is ``current``.
+        self.starting: Optional[int] = None
+        self.ending: Optional[Tuple[int, str, Optional[str], Optional[str]]] = None
 
     def over(self) -> bool:
         """Whether an agent that runs one job has nothing left to do: the
@@ -2772,6 +2844,8 @@ class Agent:
         of its nodes (GPU-504)."""
         if self.current is not None:
             return self.current.id
+        if self.starting is not None:
+            return self.starting
         return next((tail.job_id for tail in self.tails), None)
 
     def report(self, job_id: int, state: str, message: Optional[str] = None, run_id: Optional[str] = None) -> Dict[str, Any]:
@@ -2884,37 +2958,130 @@ class Agent:
         if self.serving is not None:
             self.serving.stop_rendezvous()
             self.serving = None
+        self.starting = int(job["id"])
         try:
-            self.current = Running(job, self.config)
+            cancelled = self._start(job)
         except Exception as exc:
             log("job %d cannot start: %s" % (job["id"], exc))
+            self.starting = None
             # Until heard, like the end of a job that ran (GPU-530): a 5xx or no
             # answer here left the job "claimed" for good, since only a start
             # of the agent closes what it holds.
             self._report_until_heard(int(job["id"]), "failed", "the agent could not start it: %s" % exc, None)
             return
+        self.starting = None
+        if self.current is None:
+            self._report_until_heard(int(job["id"]), "failed", "stopped on request", None)
+            return
+        if cancelled:
+            self.current.stop()
         self.current.last_report = time.monotonic()
         self.tails.extend(self.current.outputs)
         self.report(self.current.id, "running", run_id=self.current.run_id)
 
-    def _unmount(self, running: Running) -> Optional[str]:
-        """Unmount what the job had mounted, if it did, and why its files may
-        not all be in the bucket. This agent is still heard meanwhile: a last
-        upload can take minutes, and a backend gives back a machine that has
-        gone silent."""
-        if getattr(running, "mount", None) is None:
-            return None
-        answer: List[Optional[str]] = []
-        unmounting = threading.Thread(target=lambda: answer.append(running.unmount()))
-        unmounting.start()
-        while True:
-            unmounting.join(POLL_SECONDS)
-            if not unmounting.is_alive():
-                return answer[0]
+    def _start(self, job: Dict[str, Any]) -> bool:
+        """Start the job as ``current``; whether it was cancelled meanwhile,
+        and with no ``current`` before it had started.
+
+        One with a folder to mount takes as long as the bucket does to list
+        it: this agent is heard meanwhile, and a stop gives the mount up."""
+        if not job.get("mount"):
+            self.current = Running(job, self.config)
+            return False
+        abandon = threading.Event()
+
+        def start() -> None:
+            self.current = Running(job, self.config, abandon)
+
+        try:
+            self._while_heard(start, int(job["id"]), None, abandon.set)
+        except Exception:
+            if not abandon.is_set():
+                raise
+            log("job %d was stopped while its folder was being mounted" % job["id"])
+        return abandon.is_set()
+
+    def _while_heard(self, work: Callable[[], Any], job_id: int, run_id: Optional[str],
+                     stopped: Callable[[], None]) -> Any:
+        """Do ``work`` in a thread, with this agent heard and the job reported
+        meanwhile: a backend gives back a machine that has gone silent, and
+        gives to another a job nobody names. ``stopped`` is called when the
+        backend cancels the job or this machine is told to stop, and has to
+        bring ``work`` to its end, which is waited for either way."""
+        ended: List[Tuple[Any, Optional[BaseException]]] = []
+
+        def run() -> None:
             try:
-                self.beat()
+                ended.append((work(), None))
+            except BaseException as exc:
+                ended.append((None, exc))
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        told: Optional[Terminated] = None
+        cancelled = False
+        while worker.is_alive():
+            try:
+                worker.join(POLL_SECONDS)
+                if worker.is_alive():
+                    self.beat()
+                    if not cancelled and self._cancelled(job_id, run_id):
+                        cancelled = True
+                        stopped()
+            except Terminated as exc:
+                told = exc
+                stopped()
             except (Unreachable, RuntimeError):
                 pass
+        if told is not None:
+            raise told
+        answer, failed = ended[0]
+        if failed is not None:
+            raise failed
+        return answer
+
+    def _unmount(self, running: Running, hurry: bool = False) -> Optional[str]:
+        """Unmount what the job had mounted, if it did, and why its files may
+        not all be in the bucket; ``hurry`` when the machine is being stopped."""
+        if getattr(running, "mount", None) is None:
+            return None
+        if hurry:
+            running.hurry()
+        return self._while_heard(running.unmount, running.id, running.run_id, running.hurry)
+
+    def _cancelled(self, job_id: int, run_id: Optional[str]) -> bool:
+        """Say the job is running; whether the backend wants it stopped."""
+        try:
+            answer = self.report(job_id, "running", run_id=run_id)
+        except Refusal as exc:
+            if exc.status not in (404, 410):
+                raise
+            # The backend has no such job of this node's (GPU-619): one
+            # deleted, or claimed again elsewhere. Nobody will see what it
+            # does, so it stops as if cancelled rather than hold the GPU.
+            log("job %d: the backend no longer has it (%s); stopping it" % (job_id, exc))
+            return True
+        return answer.get("state") == "cancelled"
+
+    @staticmethod
+    def _end_of(running: Running, code: int, problem: Optional[str]) -> Tuple[str, Optional[str]]:
+        """How a job whose process has exited ended: the state and the
+        message to report."""
+        state: str
+        message: Optional[str]
+        fault = running.fault()
+        if running.stop_requested_at is not None:
+            state, message = "failed", "stopped on request"
+        elif code == 0:
+            state, message = "finished", None
+        elif fault:
+            state, message = "failed", fault
+        else:
+            state, message = "failed", "exit code %d\n%s" % (code, running.tail())
+        if problem:
+            # What the job itself ended with comes first, where it failed.
+            state, message = "failed", "%s\n%s" % (message, problem) if message else problem
+        return state, message
 
     def watch(self) -> None:
         running = self.current
@@ -2943,17 +3110,7 @@ class Agent:
                 output.done = True
             self.send_logs()
             self.current = None
-            if running.stop_requested_at is not None:
-                state, message = "failed", "stopped on request"
-            elif code == 0:
-                state, message = "finished", None
-            elif fault:
-                state, message = "failed", fault
-            else:
-                state, message = "failed", "exit code %d\n%s" % (code, running.tail())
-            if problem:
-                # What the job itself ended with comes first, where it failed.
-                state, message = "failed", "%s\n%s" % (message, problem) if message else problem
+            state, message = self._end_of(running, code, problem)
             log("job %d %s (exit code %d)" % (running.id, "stopped" if running.stop_requested_at else state, code))
             try:
                 self._report_until_heard(running.id, state, message, running.run_id)
@@ -2984,17 +3141,7 @@ class Agent:
         running.push_while_running(self.config)
         if time.monotonic() - running.last_report >= REPORT_SECONDS:
             running.last_report = time.monotonic()
-            try:
-                answer = self.report(running.id, "running", run_id=running.run_id)
-            except Refusal as exc:
-                if exc.status not in (404, 410):
-                    raise
-                # The backend has no such job of this node's (GPU-619): one
-                # deleted, or claimed again elsewhere. Nobody will see what it
-                # does, so it stops as if cancelled rather than hold the GPU.
-                log("job %d: the backend no longer has it (%s); stopping it" % (running.id, exc))
-                answer = {"state": "cancelled"}
-            if answer.get("state") == "cancelled":
+            if self._cancelled(running.id, running.run_id):
                 running.stop()
 
     def keep_stopping(self) -> None:
@@ -3013,13 +3160,22 @@ class Agent:
         its last checkpoint to the bucket, which needs no backend."""
         running = self.current
         if running is not None:
-            running.stop(reason)
-            while running.process.poll() is None:
-                time.sleep(LOG_SECONDS)
-                # A second call kills a job still there after the grace.
+            code = running.process.poll()
+            if code is None:
                 running.stop(reason)
-            running.close()
-            self._unmount(running)
+                while running.process.poll() is None:
+                    time.sleep(LOG_SECONDS)
+                    # A second call kills a job still there after the grace.
+                    running.stop(reason)
+                running.close()
+                self._unmount(running, hurry=True)
+            else:
+                # Over before the stop, with its files still being saved: it
+                # is reported as it ended, or one that finished is run again.
+                running.kill()
+                running.close()
+                problem = self._unmount(running, hurry=True)
+                self.ending = (running.id, *self._end_of(running, code, problem), running.run_id)
             log("job %d stopped" % running.id)
         for serving in (self.serving, running):
             if serving is not None and getattr(serving, "rendezvous", None) is not None:
@@ -3031,20 +3187,27 @@ class Agent:
         reaper found the node gone, its last output never arrived; once and
         not until heard, because the machine is going away."""
         running = self.current
-        if running is None:
+        ending = self.ending
+        if running is not None:
+            for output in running.outputs:
+                output.done = True
+            if ending is None:
+                # Already unmounted by ``stop_job``: this is what it found.
+                problem = self._unmount(running)
+                ending = (running.id, INTERRUPTED,
+                          "the machine running it was stopped" + ("\n" + problem if problem else ""), running.run_id)
+        elif ending is None and self.starting is not None:
+            # Claimed, and stopped before it had started.
+            ending = (self.starting, INTERRUPTED, "the machine running it was stopped", None)
+        if ending is None:
             return
-        for output in running.outputs:
-            output.done = True
         self.logs_after = 0.0
         self.send_logs()
-        self.current = None
-        # Already unmounted by ``stop_job``: this is what it found.
-        problem = self._unmount(running)
-        message = "the machine running it was stopped" + ("\n" + problem if problem else "")
+        self.current = self.starting = self.ending = None
         try:
-            self.report(running.id, INTERRUPTED, message, running.run_id)
+            self.report(*ending)
         except (Unreachable, RuntimeError) as exc:
-            log("job %d: its end could not be reported (%s)" % (running.id, exc))
+            log("job %d: its end could not be reported (%s)" % (ending[0], exc))
 
     def send_logs(self) -> None:
         """Send what the jobs printed since the last time; drop a finished
@@ -3089,6 +3252,7 @@ class Agent:
                 # Not a run's store: the script did not use Ravex, and there
                 # will never be anything to send. An agent that leaves when
                 # this is done would otherwise wait for it all it may.
+                log("%s holds no run, and nothing to send" % store)
                 self._forget_ship(store)
             elif time.monotonic() - self.ship_failing.setdefault(store, time.monotonic()) > SHIP_GIVE_UP_SECONDS:
                 # Not for ever (GPU-619): a store whose token was revoked, or
@@ -3138,23 +3302,29 @@ class Agent:
     def _report_until_heard(self, job_id: int, state: str, message: Optional[str], run_id: Optional[str]) -> None:
         # The end of a job is the one report that must not be lost: without it
         # the backend shows a run as going forever.
+        self.ending = (job_id, state, message, run_id)
+        if self.config.once and self.leave_by is None:
+            self.leave_by = time.monotonic() + ONCE_LEAVE_SECONDS
         while True:
             try:
                 self.report(job_id, state, message, run_id)
+                self.ending = None
                 return
             except Unreachable:
                 pass
             except Refusal as exc:
                 if exc.status < 500:
+                    self.ending = None
                     raise
                 # A backend failing for a moment, as during a deploy: the
                 # same word again, whatever the word. Raised, a job that had
                 # finished stayed "running" on the backend for good, since
                 # nothing here would say it again (GPU-474).
-            if self.alone():
+            if self.alone() or (self.leave_by is not None and time.monotonic() >= self.leave_by):
                 # Nobody to tell for longer than this agent waits: the loop
-                # gives the machine back, and the backend's reaper finds the
-                # node gone and settles the job.
+                # gives the machine back, or leaves after its one job, and the
+                # backend's reaper finds the node gone and settles the job.
+                self.ending = None
                 log("job %d: the backend never heard it %s" % (job_id, state))
                 return
             time.sleep(POLL_SECONDS * 2)

@@ -22,7 +22,10 @@ RUN pip install uv==0.13.8
 # bucket, mounted"): fuse3 for fusermount3, and tigrisfs, by version and by
 # the sha256 of its release for x86-64, since it runs as root with the job's
 # keys. The container needs FUSE for it: --device /dev/fuse --cap-add SYS_ADMIN.
+# fusermount3 comes setuid, for users who mount: here only root does, and a job
+# has no use for a program of root's.
 RUN apt-get update && apt-get install -y --no-install-recommends fuse3 && rm -rf /var/lib/apt/lists/* \
+    && chmod u-s /usr/bin/fusermount3 \
     && curl -fsSL -o /tmp/tigrisfs.tar.gz https://github.com/tigrisdata/tigrisfs/releases/download/v1.2.1/tigrisfs_1.2.1_linux_amd64.tar.gz \
     && echo "9fd6e7a9f3e7d86571ea55c66459205e94dfa5f6a25887d7e95c0a46f7641ed4  /tmp/tigrisfs.tar.gz" | sha256sum -c - \
     && tar -xzf /tmp/tigrisfs.tar.gz -C /usr/local/bin --no-same-owner tigrisfs \
