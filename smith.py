@@ -850,7 +850,9 @@ took("libraries ready", began)
 # The GPUs, once per machine, with the torch the job will use (GPU-188): a
 # machine whose container cannot reach them would train on the CPU, slowly,
 # and be paid for as a GPU. Said in the fault file, which the agent reports.
-if spec["gpu_check"] and not os.path.isfile(spec["gpu_checked"]):
+# Once per PyTorch: a driver that runs one CUDA may be too old for the next.
+spec["gpu_checked"] += "-" + str(template.get("torch"))
+if spec["gpu_check"] and not bare and not os.path.isfile(spec["gpu_checked"]):
     since = time.monotonic()
     try:
         # As the training will run: a GPU root reaches and the job's user does
@@ -2545,15 +2547,14 @@ class Running:
     @staticmethod
     def _checked_template(job: Dict[str, Any], config: Config) -> Dict[str, str]:
         """The job's template, which this machine must be able to make: a
-        Python it has a PyTorch for, and that PyTorch's version (GPU-523)."""
+        Python it has a PyTorch for (GPU-523). Whatever PyTorch it names: one
+        the image has no lock of comes from PyTorch's index."""
         template = job.get("template")
         if not isinstance(template, dict):
             raise RuntimeError("the job says nothing of the libraries it trains with (its template)")
-        python, torch = str(template.get("python") or ""), str(template.get("torch") or "")
+        python = str(template.get("python") or "")
         if python not in config.pythons:
             raise RuntimeError("this machine makes Python %s, not %s" % (", ".join(config.pythons), python))
-        if torch.split("+", 1)[0] != config.torch.split("+", 1)[0]:
-            raise RuntimeError("this machine has PyTorch %s, not %s" % (config.torch, torch))
         return {key: str(template.get(key) or "") for key in ("python", "torch", "ravex", "moonclip")}
 
     def python(self) -> Optional[str]:

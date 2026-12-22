@@ -38,8 +38,9 @@ Ravex or Moonclip. A job carries a template, the exact versions
 and before its script `environment.py` makes that environment on the machine,
 once: a Python of that version installed by uv into a folder of its own
 (`<runs>/_envs/<template>/`), torch into it (from the GPU image's lock for that
-Python, `runtime/cp312.json` and the others, or torch's CPU build from its
-index), then Ravex, Moonclip, psutil and, on a GPU, nvidia-ml-py. The next job
+Python, `runtime/cp312.json` and the others, when it is that build; any other from
+PyTorch's own index, by version, which takes no new image; its CPU build on a
+machine with no GPU), then Ravex, Moonclip, psutil and, on a GPU, nvidia-ml-py. The next job
 with the same template finds it made. A repository's requirements are a
 virtual environment on top of it, with `--system-site-packages`. A job whose
 product is the files of a mounted folder (`mount`, below) gets the Python alone,
@@ -48,8 +49,8 @@ the imports of the repository's own files from the script and looks for torch,
 Ravex or Moonclip there and in the requirements. A script it starts as a process
 of its own is not followed. A machine
 claims only what it can make: it sends the backend `pythons` (the ones it has
-a torch for: the GPU image's locks, or `pythons` in the file) and `torch`, and
-a job without a template, or with one it cannot make, fails saying so. A
+a torch for: the GPU image's locks, or `pythons` in the file) and `torch`, the
+build it has at hand, though it makes any; a job without a template, or with one it cannot make, fails saying so. A
 script of `[scripts]` written `ravex:<path>` is a file of the job's Ravex
 release, its examples and benches, fetched once per release from its tag.
 
@@ -246,8 +247,8 @@ away sooner than that, set it lower: a mounted folder is unmounted, in up to
 `SMITH_IMAGE`, which the GPU image sets to its own tag, is written as the first
 line of every job's output: `[smith] image ghcr.io/.../smith-gpu:<commit>`.
 
-**The GPU check.** On hardware named `gpu...`, the first job's environment,
-once made, is asked whether its GPUs work: torch sees CUDA, as many GPUs as
+**The GPU check.** On hardware named `gpu...`, the first environment with each
+PyTorch build, once made, is asked whether its GPUs work: torch sees CUDA, as many GPUs as
 `SMITH_GPUS`, and a small sum on each (the image has no torch of its own to
 ask before, GPU-523). A machine whose container cannot reach its GPU would
 otherwise train on the CPU, slowly, while it is paid for as a GPU. If the

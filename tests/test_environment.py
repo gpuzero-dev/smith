@@ -30,10 +30,9 @@ class TestWhatAMachineTakes:
         with pytest.raises(RuntimeError, match="makes Python 3.12, not 3.13"):
             smith.Running._checked_template(_job(python="3.13"), _config(tmp_path))
 
-    def test_another_torch_is_refused_and_another_build_of_it_is_not(self, tmp_path):
-        with pytest.raises(RuntimeError, match="has PyTorch"):
-            smith.Running._checked_template(_job(torch="2.10.0+cu128"), _config(tmp_path))
-        assert smith.Running._checked_template(_job(torch="2.11.0+cu128"), _config(tmp_path))["ravex"] == "0.19.0"
+    def test_any_torch_is_taken(self, tmp_path):
+        checked = smith.Running._checked_template(_job(torch="2.14.1+cu130"), _config(tmp_path))
+        assert (checked["torch"], checked["ravex"]) == ("2.14.1+cu130", "0.19.0")
 
     def test_a_job_with_no_template_is_refused(self, tmp_path):
         job = _job()
@@ -98,13 +97,19 @@ class TestMakingIt:
         ran = self._faked(monkeypatch, tmp_path)
         locks = tmp_path / "locks"
         locks.mkdir()
-        (locks / "cp312.json").write_text("{}")
+        (locks / "cp312.json").write_text(json.dumps({"files": [
+            {"name": "torch-2.11.0%2Bcu128-cp312-cp312-manylinux_2_28_x86_64.whl"}]}))
         environment.ensure({**TEMPLATE, "torch": "2.11.0+cu128"}, str(tmp_path / "envs"), str(locks),
                            signed="http://backend/api/cache/global", gpu=True)
         runtime = next(command for command in ran if "--manifest" in command)
         assert runtime[runtime.index("--manifest") + 1] == str(locks / "cp312.json")
         assert runtime[runtime.index("--signed") + 1] == "http://backend/api/cache/global"
         assert environment.NVIDIA_ML_PY in ran[-1]
+        # Any other build is not that lock's: from PyTorch's index, by name.
+        ran.clear()
+        environment.ensure({**TEMPLATE, "torch": "2.14.1+cu130"}, str(tmp_path / "envs"), str(locks), gpu=True)
+        assert "torch==2.14.1+cu130" in ran[2] and "https://download.pytorch.org/whl/cu130" in ran[2]
+        assert not any("--manifest" in command for command in ran)
 
     def test_a_python_the_image_has_no_lock_for_is_said(self, monkeypatch, tmp_path):
         self._faked(monkeypatch, tmp_path)

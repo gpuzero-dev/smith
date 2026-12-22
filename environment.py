@@ -2,8 +2,9 @@
 
 A job says what it trains with - ``{python, torch, ravex, moonclip}``, the
 exact versions - and this makes that environment on the node, once: a
-Python of that version, PyTorch from the image's lock for it (or the CPU
-build from PyTorch's index), then Ravex and Moonclip and what Ravex reads
+Python of that version, PyTorch from the image's lock for it when that is
+the build asked for, else from PyTorch's own index (the CPU build on a
+machine with no GPU), then Ravex and Moonclip and what Ravex reads
 the machine with. The image carries none of it but uv and the locks, so a
 release of Ravex or Moonclip needs no new image.
 
@@ -49,6 +50,8 @@ _PYTHON = re.compile(r"3\.[0-9]{1,2}")
 RAVEX_SOURCE = "https://github.com/gpuzero-dev/ravex/archive/refs/tags/v%s.tar.gz"
 #: Where the CPU build of PyTorch is published; PyPI's own is CUDA's.
 CPU_INDEX = "https://download.pytorch.org/whl/cpu"
+#: And each CUDA build, ``cu130`` and the like.
+CUDA_INDEX = "https://download.pytorch.org/whl/%s"
 #: What Ravex samples the machine with, in every job's environment, pinned
 #: (GPU-530): the newest on the day each environment was made was code no one
 #: had chosen, in every job. psutil's abi3 wheels and nvidia-ml-py's pure
@@ -90,6 +93,15 @@ def lock_for(locks: Optional[str], python: str) -> Optional[str]:
     return path if os.path.isfile(path) else None
 
 
+def _locked(lock: Optional[str], torch: str) -> bool:
+    """Whether the image's lock is of this very build of PyTorch."""
+    if not lock:
+        return False
+    with open(lock, encoding="utf-8") as handle:
+        names = [str(entry.get("name", "")).replace("%2B", "+") for entry in json.load(handle).get("files", [])]
+    return any(name.startswith("torch-%s-" % torch) for name in names)
+
+
 def _run(command: List[str], what: str, env: Optional[Dict[str, str]] = None) -> str:
     done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env)
     if done.returncode != 0:
@@ -106,7 +118,8 @@ def _install(uv: str, python: str, versions: Dict[str, str], lock: Optional[str]
     # runtime.py, which installs PyTorch into it, passes the same flag
     # (GPU-576).
     install = [uv, "pip", "install", "--python", python, "--break-system-packages"]
-    if lock:
+    version, _, build = versions["torch"].partition("+")
+    if lock and _locked(lock, versions["torch"]):
         say("installing PyTorch %s from the image's lock" % versions["torch"])
         command = [sys.executable, runtime_script or os.path.join(os.path.dirname(__file__), "runtime.py"),
                    "install", "--manifest", lock, "--python", python]
@@ -115,12 +128,16 @@ def _install(uv: str, python: str, versions: Dict[str, str], lock: Optional[str]
         if subprocess.run(command, stdin=subprocess.DEVNULL).returncode != 0:
             raise RuntimeError("could not install PyTorch %s" % versions["torch"])
     else:
-        # The CPU build by its own local version, which only PyTorch's CPU
-        # index has: asked as plain `torch==2.11.0` with that index beside
-        # PyPI, uv took PyPI's CUDA build.
-        cpu = versions["torch"].split("+", 1)[0] + "+cpu"
-        say("installing PyTorch %s" % cpu)
-        _run(install + ["torch==" + cpu, "--extra-index-url", CPU_INDEX], "install PyTorch")
+        # By its local version, which only PyTorch's index of that build has:
+        # asked as plain `torch==2.11.0` with the index beside PyPI, uv took
+        # PyPI's CUDA build. A machine with no GPU gets the CPU build of any.
+        # shortcut: a build the image has no lock of comes from PyTorch's
+        # index at every new machine, by version and not by hash; lock it in
+        # the image once it is the one most jobs ask for.
+        cuda = gpu and re.fullmatch(r"cu[0-9]{3}", build)
+        torch, index = (versions["torch"], CUDA_INDEX % build) if cuda else (version + "+cpu", CPU_INDEX)
+        say("installing PyTorch %s" % torch)
+        _run(install + ["torch==" + torch, "--extra-index-url", index], "install PyTorch %s" % torch)
     say("installing Ravex %(ravex)s and Moonclip %(moonclip)s" % versions)
     # What Ravex reads the machine with: CPU and RAM, and the GPUs where there are.
     extra = [PSUTIL] + ([NVIDIA_ML_PY] if gpu else [])
