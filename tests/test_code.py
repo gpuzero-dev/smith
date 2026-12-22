@@ -6,8 +6,10 @@ path is checked before anything runs - a Python file inside the checkout and
 nothing else - and that the file the person chose is the one that runs.
 """
 
+import ast
 import json
 import os
+import re
 import sys
 
 import pytest
@@ -178,3 +180,53 @@ def test_prepare_never_follows_a_marker_symlink_when_writing(tmp_path):
     assert victim.read_text(encoding="utf-8") == "keep me intact"
     assert not ready.is_symlink() and ready.is_file()
 
+
+PLAIN = "import os, data.text\nprint('ran without')"
+
+
+@pytest.mark.parametrize("files, without", [
+    ({"prepare.py": PLAIN, "data/text.py": "import re", "train.py": "import torch"}, True),
+    ({"prepare.py": PLAIN, "data/text.py": "from . import tokens", "data/tokens.py": "import torchtext"}, False),
+    ({"prepare.py": PLAIN, "data/text.py": "", "data/__init__.py": "import ravex"}, False),
+    ({"prepare.py": "def f():\n    from src.lib import x", "src/lib/x.py": "import torch"}, False),
+    ({"prepare.py": "import os", "requirements.txt": "numpy\ntorch>=2"}, False),
+    ({"prepare.py": "import os", "requirements.txt": "numpy"}, True),
+    ({"prepare.py": "not python at all"}, False),
+])
+def test_a_script_is_given_torch_only_if_it_reaches_it(tmp_path, files, without):
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    source = next(node for node in ast.parse(smith._PREPARE).body
+                  if isinstance(node, ast.FunctionDef) and node.name == "needs_libraries")
+    names = {"ast": ast, "os": os, "re": re}
+    exec(ast.unparse(source), names)
+    assert names["needs_libraries"](str(tmp_path), "prepare.py") is not without
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symbolic links need privileges on Windows")
+def test_a_linked_folder_counts_as_reaching_torch(tmp_path):
+    (tmp_path / "prepare.py").write_text("import data.text")
+    (tmp_path / "data").symlink_to(tmp_path)
+    source = next(node for node in ast.parse(smith._PREPARE).body
+                  if isinstance(node, ast.FunctionDef) and node.name == "needs_libraries")
+    names = {"ast": ast, "os": os, "re": re}
+    exec(ast.unparse(source), names)
+    assert names["needs_libraries"](str(tmp_path), "prepare.py")
+
+
+def test_a_job_that_prepares_files_runs_without_torch_and_reads_no_cache(tmp_path, monkeypatch):
+    popped = 'spec = json.loads(os.environ.pop("SMITH_PREPARE"))'
+    assert popped in smith._PREPARE
+    monkeypatch.setattr(smith, "_PREPARE", smith._PREPARE.replace(popped, popped + '; spec["prepares"] = True'))
+    _fetched(tmp_path, {"prepare.py": "print('ran without')"})
+    made(tmp_path / "runs", {"python": "3.12"})
+    config = _config(tmp_path)
+    config.cache_service = True
+    running = smith.Running(dict(_job("prepare.py"), job_token="gzjt_the-jobs"), config)
+    assert running.process.wait(timeout=60) == 0
+    with open(running.log_path, encoding="utf-8") as handle:
+        out = handle.read()
+    assert "runs without them" in out and "ran without" in out and "cache" not in out
+    # Nothing is shipped or pushed with a Python that has no Ravex.
+    assert running.python() is None

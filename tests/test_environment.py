@@ -84,6 +84,16 @@ class TestMakingIt:
         # Made once: the next job with the same template installs nothing.
         assert environment.ensure(TEMPLATE, str(tmp_path)) == python and len(ran) == 4
 
+    def test_a_python_alone_installs_nothing_else(self, monkeypatch, tmp_path):
+        ran = self._faked(monkeypatch, tmp_path)
+        # Also on a machine with no PyTorch for it: none is wanted.
+        (tmp_path / "locks").mkdir()
+        python = environment.ensure({"python": "3.12"}, str(tmp_path), str(tmp_path / "locks"))
+        assert [command[1:3] for command in ran] == [["python", "install"], ["python", "find"]]
+        assert environment.ensure({"python": "3.12"}, str(tmp_path)) == python and len(ran) == 2
+        # Not the folder of the template with the libraries, which has them.
+        assert environment.folder("", {"python": "3.12"}) != environment.folder("", TEMPLATE)
+
     def test_with_the_images_lock_torch_comes_from_runtime_py(self, monkeypatch, tmp_path):
         ran = self._faked(monkeypatch, tmp_path)
         locks = tmp_path / "locks"

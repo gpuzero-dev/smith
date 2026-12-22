@@ -41,7 +41,12 @@ once: a Python of that version installed by uv into a folder of its own
 Python, `runtime/cp312.json` and the others, or torch's CPU build from its
 index), then Ravex, Moonclip, psutil and, on a GPU, nvidia-ml-py. The next job
 with the same template finds it made. A repository's requirements are a
-virtual environment on top of it, with `--system-site-packages`. A machine
+virtual environment on top of it, with `--system-site-packages`. A job whose
+product is the files of a mounted folder (`mount`, below) gets the Python alone,
+in seconds instead of minutes, unless its script needs the rest: smith follows
+the imports of the repository's own files from the script and looks for torch,
+Ravex or Moonclip there and in the requirements. A script it starts as a process
+of its own is not followed. A machine
 claims only what it can make: it sends the backend `pythons` (the ones it has
 a torch for: the GPU image's locks, or `pythons` in the file) and `torch`, and
 a job without a template, or with one it cannot make, fails saying so. A
@@ -142,7 +147,8 @@ template environments in `_envs`, a repository's checkout or the virtual
 environment made for it in `_code` - all of which the next job runs. It
 writes its run's store, its output, and `_jobs/<id>`, its home and its own
 caches of compiled kernels and wheels, pulled from its owner's cache before
-it starts. smith has to be root for that, on Linux; given a job user
+it starts: the wheels when the repository has requirements to install, the
+kernels on a GPU. smith has to be root for that, on Linux; given a job user
 otherwise it does not start, and says why. Without `SMITH_JOB_USER` - a
 person's own machine, Windows and macOS included - the job runs as smith's
 own user, and could read smith's token the same way: the machine is that

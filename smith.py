@@ -544,9 +544,10 @@ _FOLDER = re.compile(r"%s(?:/%s)*" % (_NAME, _NAME))
 
 #: Every job runs this first, as its own process (GPU-523): make the
 #: environment its template asks for (``environment.py``), check the GPUs
-#: once per machine, then for a repository's job fetch the commit and install
-#: its requirements on top, and become the training. In the job's process
-#: and not in this agent, so installs of several minutes neither stop the
+#: once per machine, then for a repository's job install its requirements on
+#: top, and become the training. The commit is fetched before all that: a job
+#: that prepares files gets PyTorch and Ravex only if its script uses them.
+#: In the job's process and not in this agent, so installs of several minutes neither stop the
 #: heartbeats nor escape the job's output, and a stop reaches them like it
 #: reaches the training. What it made is written to the job's ``ready`` file,
 #: which the agent reads for the Python of the rendezvous, of ``ravex ship``
@@ -566,7 +567,7 @@ _FOLDER = re.compile(r"%s(?:/%s)*" % (_NAME, _NAME))
 #: the job can then read and not write. Only then does the preparer drop to the job's
 #: user and become the training.
 _PREPARE = r"""
-import base64, json, os, shutil, signal, subprocess, sys, time, urllib.request
+import ast, base64, json, os, re, shutil, signal, subprocess, sys, time, urllib.request
 
 # Every step says how long it took, from this process's start: the job's log
 # is the only place the time of a node's start can be read from, and its lines
@@ -704,9 +705,128 @@ def wheels_report(python):
         say("the compiled wheels were not reported: %s" % exc)
 
 
+# Whether ``path`` is a regular file and not a symbolic link: a repository or
+# its install runs untrusted code inside the checkout and must not redirect the
+# agent's marker reads or writes through a link.
+def is_marker(path):
+    return not os.path.islink(path) and os.path.isfile(path)
+
+
+def unlink_entry(path):
+    if not os.path.lexists(path):
+        return
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    else:
+        os.unlink(path)
+
+
+# Write a marker file without ever following a symbolic link at ``path``.
+def write_marker(path, text=""):
+    unlink_entry(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        if text:
+            handle.write(text)
+
+
+# Whether a job that prepares files needs the template's PyTorch, Ravex and
+# Moonclip, minutes to install: some file its script reaches through the
+# repository's own imports names one of them, or its requirements do. Read and
+# never run. What cannot be followed - a link, a file that does not parse -
+# counts as a yes; a script started as a process of its own is not seen.
+def needs_libraries(tree, script):
+    named = re.compile(r"\b(torch|ravex|moonclip)")
+    files = {}
+    for folder, dirs, names in os.walk(tree):
+        dirs[:] = [name for name in dirs if not name.startswith(".")]
+        if any(os.path.islink(os.path.join(folder, name)) for name in dirs):
+            return True
+        for name in names:
+            files["/" + os.path.relpath(os.path.join(folder, name), tree).replace(os.sep, "/")] = None
+    waiting = ["/" + script] + [name for name in ("/requirements.txt", "/pyproject.toml") if name in files]
+    seen = set(waiting)
+    while waiting:
+        name = waiting.pop()
+        path = os.path.join(tree, *name.split("/")[1:])
+        try:
+            if os.path.islink(path):
+                return True
+            with open(path, encoding="utf-8") as handle:
+                text = handle.read()
+            if named.search(text):
+                return True
+            if not name.endswith(".py"):
+                continue
+            modules = set()
+            for node in ast.walk(ast.parse(text)):
+                if isinstance(node, ast.Import):
+                    modules.update(entry.name for entry in node.names)
+                elif isinstance(node, ast.ImportFrom):
+                    base = node.module + "." if node.module else ""
+                    modules.update(base + entry.name for entry in node.names)
+        except (OSError, ValueError, SyntaxError, RecursionError, MemoryError):
+            return True
+        for module in modules:
+            parts = module.split(".")
+            for count in range(1, len(parts) + 1):
+                ends = ("/%s.py" % "/".join(parts[:count]), "/%s/__init__.py" % "/".join(parts[:count]))
+                for found in [file for file in files if file.endswith(ends) and file not in seen]:
+                    seen.add(found)
+                    waiting.append(found)
+    return False
+
+
+# The commit first: what its script imports says which libraries it needs.
+if spec["code"]:
+    code = spec["code"]
+    tree = code["tree"]
+    short = code["commit"][:12]
+    fetched = os.path.join(tree, ".smith-fetched")
+    was_fetched = is_marker(fetched)
+    if was_fetched:
+        say("%s at %s, fetched before" % (code["repo"], short))
+        # When it was last used, for the agent that makes room (GPU-620).
+        if os.utime in getattr(os, "supports_follow_symlinks", set()):
+            os.utime(fetched, follow_symlinks=False)
+        else:
+            os.utime(fetched)
+    else:
+        # From nothing each time: a fetch cut short leaves no marker.
+        shutil.rmtree(tree, ignore_errors=True)
+        os.makedirs(tree)
+        say("fetching %s at %s" % (code["repo"], short))
+        since = time.monotonic()
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        if token:
+            # In git's environment, where other users of the machine cannot read
+            # it, rather than in the address or on the command line.
+            basic = base64.b64encode(("x-access-token:" + token).encode()).decode()
+            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.extraHeader",
+                       GIT_CONFIG_VALUE_0="Authorization: Basic " + basic)
+        run(["git", "init", "-q", tree], "make a repository in " + tree, env=env)
+        run(["git", "-C", tree, "fetch", "-q", "--depth", "1", code["repo"], code["commit"]],
+            "fetch commit %s; is the repository right, and is a private one given its token?" % short, env=env)
+        run(["git", "-C", tree, "checkout", "-q", "--detach", "FETCH_HEAD"], "check out " + short, env=env)
+        # Drop any marker file or link the untrusted commit itself carried
+        # before writing our own, so a repository can neither forge a ready
+        # marker nor point our marker write outside the checkout.
+        for name in os.listdir(tree):
+            if name == ".smith-fetched" or name.startswith(".smith-ready-"):
+                unlink_entry(os.path.join(tree, name))
+        write_marker(fetched)
+        took("fetched", since)
+
+template = spec["template"]
+bare = bool(spec["code"] and spec["prepares"]) and not needs_libraries(tree, spec["script"])
+if bare:
+    say("its script uses neither PyTorch nor Ravex: it runs without them")
+    template = {"python": template["python"]}
+
 # The template's environment: made once per machine, said in the output.
 made = os.path.join(spec["envs"], ".made-%d.json" % os.getpid())
-command = [sys.executable, spec["environment_script"], "ensure", "--template", json.dumps(spec["template"]),
+command = [sys.executable, spec["environment_script"], "ensure", "--template", json.dumps(template),
            "--root", spec["envs"], "--out", made]
 if spec["locks"]:
     command += ["--locks", spec["locks"]]
@@ -748,72 +868,9 @@ if spec["gpu_check"] and not os.path.isfile(spec["gpu_checked"]):
     open(spec["gpu_checked"], "w").close()
     took("GPUs checked: %s" % last, since)
 
-# Whether ``path`` is a regular file and not a symbolic link: a repository or
-# its install runs untrusted code inside the checkout and must not redirect the
-# agent's marker reads or writes through a link.
-def is_marker(path):
-    return not os.path.islink(path) and os.path.isfile(path)
-
-
-def unlink_entry(path):
-    if not os.path.lexists(path):
-        return
-    if os.path.isdir(path) and not os.path.islink(path):
-        shutil.rmtree(path)
-    else:
-        os.unlink(path)
-
-
-# Write a marker file without ever following a symbolic link at ``path``.
-def write_marker(path, text=""):
-    unlink_entry(path)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, 0o644)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        if text:
-            handle.write(text)
-
-
 if spec["code"]:
-    code = spec["code"]
-    tree = code["tree"]
     # One environment per template on top of one checkout per commit.
     ready = os.path.join(tree, ".smith-ready-" + flavour)
-    short = code["commit"][:12]
-    fetched = os.path.join(tree, ".smith-fetched")
-    was_fetched = is_marker(fetched)
-    if was_fetched:
-        say("%s at %s, fetched before" % (code["repo"], short))
-        # When it was last used, for the agent that makes room (GPU-620).
-        if os.utime in getattr(os, "supports_follow_symlinks", set()):
-            os.utime(fetched, follow_symlinks=False)
-        else:
-            os.utime(fetched)
-    else:
-        # From nothing each time: a fetch cut short leaves no marker.
-        shutil.rmtree(tree, ignore_errors=True)
-        os.makedirs(tree)
-        say("fetching %s at %s" % (code["repo"], short))
-        since = time.monotonic()
-        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
-        if token:
-            # In git's environment, where other users of the machine cannot read
-            # it, rather than in the address or on the command line.
-            basic = base64.b64encode(("x-access-token:" + token).encode()).decode()
-            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.extraHeader",
-                       GIT_CONFIG_VALUE_0="Authorization: Basic " + basic)
-        run(["git", "init", "-q", tree], "make a repository in " + tree, env=env)
-        run(["git", "-C", tree, "fetch", "-q", "--depth", "1", code["repo"], code["commit"]],
-            "fetch commit %s; is the repository right, and is a private one given its token?" % short, env=env)
-        run(["git", "-C", tree, "checkout", "-q", "--detach", "FETCH_HEAD"], "check out " + short, env=env)
-        # Drop any marker file or link the untrusted commit itself carried
-        # before writing our own, so a repository can neither forge a ready
-        # marker nor point our marker write outside the checkout.
-        for name in os.listdir(tree):
-            if name == ".smith-fetched" or name.startswith(".smith-ready-"):
-                unlink_entry(os.path.join(tree, name))
-        write_marker(fetched)
-        took("fetched", since)
     # With a user of its own the job runs in a copy of the checkout, its own
     # to write, with the repository's files where its paths expect them: the
     # checkout is the agent's, and the next job with the same commit runs it.
@@ -824,13 +881,13 @@ if spec["code"]:
         with open(ready, encoding="utf-8") as handle:
             python = json.load(handle)["python"]
     else:
-        # Before the install, with this interpreter: the wheels are built against
-        # what it has, which is what the new environment starts from.
-        cache("pull", python, ("uv",))
-        wheels_pull(python)
         wants = "requirements.txt" if os.path.isfile(os.path.join(tree, "requirements.txt")) else (
             "pyproject.toml" if os.path.isfile(os.path.join(tree, "pyproject.toml")) else None)
         if wants:
+            # Before the install, with this interpreter: the wheels are built
+            # against what it has, which is what the new environment starts from.
+            cache("pull", python, ("uv",))
+            wheels_pull(python)
             venv = os.path.join(tree, ".smith-venv-" + flavour)
             if job_user:
                 # Built in the checkout, by the job's user, who builds what it
@@ -906,12 +963,16 @@ else:
         script, root = os.path.join(work, os.path.basename(script)), work
 
 # The agent reads it for the Python of the rendezvous, the cache and the run's shipping.
-with open(spec["ready"], "w", encoding="utf-8") as handle:
-    json.dump({"python": python}, handle)
+# Not one without Ravex, which could do none of the three.
+if not bare:
+    with open(spec["ready"], "w", encoding="utf-8") as handle:
+        json.dump({"python": python}, handle)
 
 # The kernels with the interpreter that will compile them: a torch the
 # repository installed in its environment is a key of its own.
-cache("pull", python, ("triton", "inductor", "tilelang"))
+# Only on a GPU: what they are compiled for.
+if spec["gpu"]:
+    cache("pull", python, ("triton", "inductor", "tilelang"))
 
 if spec["gpus"] > 1:
     command = [python, "-m", "torch.distributed.run", "--standalone", "--nproc_per_node", str(spec["gpus"]),
@@ -2362,6 +2423,8 @@ class Running:
                     "repo": self.code["repo"], "commit": self.code["commit"],
                     "tree": os.path.join(self.code["root"], self.code["commit"]),
                 },
+                # A job whose product is the files of its mounted folder.
+                "prepares": self.mount is not None and bool(self.mount.folder),
                 "script": job["script"] if self.code is not None else script,
                 "gpus": config.gpus,
                 "launcher": _LAUNCHER,
@@ -2664,7 +2727,7 @@ class Running:
         ``settled`` is for a push while the job runs (see ``_PUSH_KERNELS``).
         At a lower priority on Linux, so it takes what the training leaves.
         """
-        if not self.cache_store or self.code is None:
+        if not self.cache_store or self.code is None or not config.hardware.startswith("gpu"):
             return None
         python = self.python()
         if python is None:

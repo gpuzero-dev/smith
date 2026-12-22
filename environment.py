@@ -62,10 +62,11 @@ def say(message: str) -> None:
 
 
 def checked(template: Dict[str, Any]) -> Dict[str, str]:
-    """The template's four versions, each held to what a version can be: they
-    become folder names and arguments to uv."""
+    """The template's versions, each held to what a version can be: they
+    become folder names and arguments to uv. All four, or the Python alone for
+    a script that uses none of the libraries."""
     out = {}
-    for key in ("python", "torch", "ravex", "moonclip"):
+    for key in ("python",) if set(template) == {"python"} else ("python", "torch", "ravex", "moonclip"):
         value = str(template.get(key) or "")
         pattern = _PYTHON if key == "python" else _VERSION
         if not pattern.fullmatch(value):
@@ -75,6 +76,8 @@ def checked(template: Dict[str, Any]) -> Dict[str, str]:
 
 
 def folder(root: str, template: Dict[str, str]) -> str:
+    if "torch" not in template:
+        return os.path.join(root, "py" + template["python"])
     name = "py{python}-torch{torch}-ravex{ravex}-moonclip{moonclip}".format(**template)
     return os.path.join(root, re.sub(r"[^A-Za-z0-9_.-]", "_", name))
 
@@ -95,43 +98,9 @@ def _run(command: List[str], what: str, env: Optional[Dict[str, str]] = None) ->
     return done.stdout
 
 
-def ensure(
-    template: Dict[str, Any],
-    root: str,
-    locks: Optional[str] = None,
-    runtime_script: Optional[str] = None,
-    signed: Optional[str] = None,
-    gpu: bool = False,
-) -> str:
-    """The Python of the template's environment, made first if it is not
-    there. ``locks`` is the image's folder of PyTorch locks, one per Python;
-    without one PyTorch's CPU build is installed from its index. ``signed``
-    is the backend's cache of the locks' wheels, passed to ``runtime.py``."""
-    versions = checked(template)
-    home = folder(root, versions)
-    marker = os.path.join(home, ".smith-ready")
-    if os.path.isfile(marker):
-        with open(marker, encoding="utf-8") as handle:
-            python = json.load(handle)["python"]
-        # When it was last used, for the agent that makes room (GPU-620).
-        os.utime(marker)
-        say("libraries ready: Python %(python)s, PyTorch %(torch)s, Ravex %(ravex)s, Moonclip %(moonclip)s" % versions)
-        return python
-    uv = shutil.which("uv")
-    if not uv:
-        raise RuntimeError("uv is not on this machine; it makes the job's environment")
-    lock = lock_for(locks, versions["python"])
-    if locks and lock is None:
-        raise RuntimeError("this machine has no PyTorch for Python %s" % versions["python"])
-    began = time.monotonic()
-    shutil.rmtree(home, ignore_errors=True)
-    os.makedirs(home)
-    # A Python of its own, so what this template installs is nobody else's.
-    env = dict(os.environ, UV_PYTHON_INSTALL_DIR=os.path.join(home, "python"))
-    say("making Python %s" % versions["python"])
-    _run([uv, "python", "install", versions["python"]], "install Python %s" % versions["python"], env)
-    python = _run([uv, "python", "find", "--managed-python", versions["python"]],
-                  "find Python %s" % versions["python"], env).strip().splitlines()[-1]
+def _install(uv: str, python: str, versions: Dict[str, str], lock: Optional[str], runtime_script: Optional[str],
+             signed: Optional[str], gpu: bool) -> None:
+    """PyTorch, then Ravex and Moonclip, into the template's own ``python``."""
     # Its own packages may be written: uv marks the Pythons it installs as
     # externally managed (since 0.13), and this one is the job's alone.
     # runtime.py, which installs PyTorch into it, passes the same flag
@@ -157,6 +126,51 @@ def ensure(
     extra = [PSUTIL] + ([NVIDIA_ML_PY] if gpu else [])
     _run(install + ["ravex==" + versions["ravex"], "moonclip==" + versions["moonclip"]] + extra,
          "install Ravex %(ravex)s and Moonclip %(moonclip)s" % versions)
+
+
+def ensure(
+    template: Dict[str, Any],
+    root: str,
+    locks: Optional[str] = None,
+    runtime_script: Optional[str] = None,
+    signed: Optional[str] = None,
+    gpu: bool = False,
+) -> str:
+    """The Python of the template's environment, made first if it is not
+    there. ``locks`` is the image's folder of PyTorch locks, one per Python;
+    without one PyTorch's CPU build is installed from its index. ``signed``
+    is the backend's cache of the locks' wheels, passed to ``runtime.py``."""
+    versions = checked(template)
+    home = folder(root, versions)
+    marker = os.path.join(home, ".smith-ready")
+    if os.path.isfile(marker):
+        with open(marker, encoding="utf-8") as handle:
+            python = json.load(handle)["python"]
+        # When it was last used, for the agent that makes room (GPU-620).
+        os.utime(marker)
+        ready = "libraries ready: Python %(python)s"
+        if "torch" in versions:
+            ready += ", PyTorch %(torch)s, Ravex %(ravex)s, Moonclip %(moonclip)s"
+        say(ready % versions)
+        return python
+    uv = shutil.which("uv")
+    if not uv:
+        raise RuntimeError("uv is not on this machine; it makes the job's environment")
+    bare = "torch" not in versions
+    lock = None if bare else lock_for(locks, versions["python"])
+    if locks and lock is None and not bare:
+        raise RuntimeError("this machine has no PyTorch for Python %s" % versions["python"])
+    began = time.monotonic()
+    shutil.rmtree(home, ignore_errors=True)
+    os.makedirs(home)
+    # A Python of its own, so what this template installs is nobody else's.
+    env = dict(os.environ, UV_PYTHON_INSTALL_DIR=os.path.join(home, "python"))
+    say("making Python %s" % versions["python"])
+    _run([uv, "python", "install", versions["python"]], "install Python %s" % versions["python"], env)
+    python = _run([uv, "python", "find", "--managed-python", versions["python"]],
+                  "find Python %s" % versions["python"], env).strip().splitlines()[-1]
+    if not bare:
+        _install(uv, python, versions, lock, runtime_script, signed, gpu)
     with open(marker, "w", encoding="utf-8") as handle:
         json.dump({"python": python, "template": versions}, handle)
     say("libraries made in %.1f s" % (time.monotonic() - began))
