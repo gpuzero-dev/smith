@@ -270,14 +270,16 @@ def test_a_job_is_not_given_what_is_the_agents_alone(tmp_path, monkeypatch):
                           price_per_hour=1.89, **RUNTIMES)
     made(tmp_path / "runs")
     job = {"id": 1, "script": "show", "mode": "fresh", "name": "n", "run_ref": "r-001", "params": {},
-           "storage": {"type": "s3", "bucket": "theirs", "region": "eu-west-1"}, "template": TEMPLATE,
+           "storage": {"type": "s3", "bucket": "theirs", "region": "eu-west-1",
+                       "access_key": "jobs-key", "secret_key": "jobs-secret"}, "template": TEMPLATE,
            "job_token": "gzjt_the-jobs"}
     running = smith.Running(job, config)
     running.process.wait(timeout=60)
     with open(running.log_path, encoding="utf-8") as handle:
         env = json.loads(handle.read().strip().splitlines()[-1])
     assert "SMITH_TOKEN" not in env
-    assert "MOONCLIP_S3_ACCESS_KEY" not in env and "MOONCLIP_S3_SECRET_KEY" not in env
+    assert env["MOONCLIP_S3_ACCESS_KEY"] == "jobs-key" and env["MOONCLIP_S3_SECRET_KEY"] == "jobs-secret"
+    assert "agents-key" not in json.dumps(env) and "agents-secret" not in json.dumps(env)
     assert env["RAVEX_STORAGE_BUCKET"] == "theirs"
     # The run reports its metrics with the job's own token, never the
     # agent's (GPU-530), and the output carries neither back.
