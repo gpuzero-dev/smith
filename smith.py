@@ -364,6 +364,8 @@ IMAGE = os.environ.get("SMITH_IMAGE", "").strip()
 #: wheels its environment is built from. By path, because the job's
 #: interpreter cannot import it - it is not installed anywhere.
 CACHE_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache.py")
+#: What copies the folders of its bucket a job needs, run as the job's user.
+INPUTS_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "inputs.py")
 #: What makes a job's environment from its template (GPU-523), run as a
 #: script with this agent's own Python.
 #: Where the preparer finds the job's secrets, kept out of its own
@@ -967,6 +969,13 @@ else:
 if not bare:
     with open(spec["ready"], "w", encoding="utf-8") as handle:
         json.dump({"python": python}, handle)
+
+# The folders of its bucket the job needs, where its script will run: as the
+# job's user, and with the keys on its input, never on a command line.
+if spec["inputs"]:
+    if subprocess.run([sys.executable, "-I", spec["inputs_script"], root], input=json.dumps(spec["inputs"]).encode(),
+                      **as_job).returncode != 0:
+        fail("the job did not start without its files")
 
 # The kernels with the interpreter that will compile them: a torch the
 # repository installed in its environment is a key of its own.
@@ -2168,6 +2177,23 @@ class Running:
                 raise RuntimeError("the job asks for a folder of its bucket mounted, and this agent mounts one only "
                                    "for a job user of its own (SMITH_JOB_USER)")
             self.mount = Mount.from_job(job["mount"])
+        inputs: Optional[Dict[str, Any]] = None
+        if job.get("inputs"):
+            if own is None:
+                raise RuntimeError("the job needs folders of its bucket, and brought no bucket (storage)")
+            if self.identity is None and self.code is None:
+                raise RuntimeError("the job needs folders of its bucket, and would run in a folder of this machine's "
+                                   "owner; this agent copies them for a repository's job, or for a job user "
+                                   "(SMITH_JOB_USER)")
+            # shortcut: with no job user a repository's jobs share the checkout
+            # of their commit, and a file copied for one is there for the next;
+            # give those a copy of it too if somebody trains two ways like that.
+            folders = [own.prefix_of(str(folder)) for folder in job["inputs"]]
+            for folder in folders:
+                if not _FOLDER.fullmatch(folder):
+                    raise RuntimeError("%r is not a folder of a bucket this agent copies" % folder)
+            inputs = {"bucket": own.bucket, "endpoint": own.endpoint, "region": own.region, "folders": folders,
+                      "access_key": own.access_key, "secret_key": own.secret_key, "session_token": own.session_token}
         # What is this agent's alone is not in the job's environment
         # (``without_secrets``, GPU-465, GPU-530). Its token: the run is given
         # it as RAVEX_METRICS_TOKEN, where it is needed, and nowhere else. Its
@@ -2425,6 +2451,8 @@ class Running:
                 },
                 # A job whose product is the files of its mounted folder.
                 "prepares": self.mount is not None and bool(self.mount.folder),
+                "inputs": inputs,
+                "inputs_script": INPUTS_SCRIPT,
                 "script": job["script"] if self.code is not None else script,
                 "gpus": config.gpus,
                 "launcher": _LAUNCHER,

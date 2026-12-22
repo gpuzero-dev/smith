@@ -9,8 +9,8 @@ from the `[scripts]` table of smith's own configuration, and its parameters beco
 `--name value` flags. `smith.py` explains the rest — environment, tokens, where a
 run's store lives, stopping, and what happens to metrics a run could not send.
 
-Only the standard library, Python 3.11 or newer. Three files: `smith.py`, the
-agent; `cache.py`, the cache of compiled wheels and kernels, which smith runs as
+Only the standard library, Python 3.11 or newer. Its main files: `smith.py`, the
+agent; `inputs.py`, which copies the folders of a bucket a job needs; `cache.py`, the cache of compiled wheels and kernels, which smith runs as
 a script with the job's own interpreter (it was `ravex cache` until Ravex
 0.8.0; a bucket store goes through `moonclip.Bucket`, which the job's
 environment has); and `builder.py`, which compiles for that cache what nodes
@@ -180,6 +180,12 @@ home and its temporary folder are not kept.
 A write there is in the bucket after `fsync`, not after `close`. When the job
 ends smith syncs every file it wrote, unmounts, and only then reports the end: a
 file that did not reach the bucket fails the job, and the message names it.
+
+Or `inputs`, a list of folders under the storage's own prefix: before the script
+starts, every file of each is copied where the script runs, under its path in its
+folder, so a script that reads `data/train.bin` finds it there. Of two at the same
+path the later folder's is kept, and the log says so; one that cannot be copied
+fails the job. It needs neither FUSE nor, for a repository's job, `SMITH_JOB_USER`.
 
 A claimed job that is one node's part of a run trained on several (Ravex's
 outer loop) carries `outer`: `member`, the name of this node's store inside the
