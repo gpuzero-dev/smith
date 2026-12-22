@@ -79,6 +79,14 @@ runs as root and has the keys in its own environment, so it needs a machine
 with FUSE and a job user of its own (``SMITH_JOB_USER``), which can neither
 read them there nor kill it.
 
+A script need not know of the folder. When a repository's script ends well,
+every file it made or changed in its working folder, the job's own copy of
+the checkout, is copied into ``folder`` under the same path: a script that
+writes ``data/input.txt`` leaves ``<folder>/data/input.txt``. What it writes
+in its home or in the temporary folder is not its result and is not kept,
+and a script that failed or was stopped leaves only what it wrote in the
+mount itself, so half a file never takes the place of a whole one.
+
 The end of such a job is not said before its files are in the bucket. The
 tool uploads behind the job's back: ``close`` answers before the object
 exists, and with the bucket out of reach the unmount and the tool itself
@@ -331,6 +339,9 @@ MOUNT_LIST_SECONDS = 300.0
 #: a slow link. From a stop on it gets less: whoever stopped the machine may
 #: take it away five minutes later, and the end still has to be reported.
 UNMOUNT_SECONDS = 600.0
+#: And how long copying there what the script left in its working folder may
+#: take before that: gigabytes, all of which go through the link meanwhile.
+KEEP_SECONDS = 1800.0
 UNMOUNT_STOPPED_SECONDS = 140.0
 
 #: How long the processes a job left may take to die before its files are
@@ -1413,6 +1424,38 @@ def mount_command(bucket: Bucket, mount: Mount, identity: Tuple[int, int]) -> Tu
     return command + ["%s:%s" % (bucket.bucket, folder), mount.path], env
 
 
+#: Copies what a job made or changed in its copy of the checkout, by size and
+#: time against the checkout, whose times the copy kept. It runs as the job's
+#: user: a link the job left is followed with no more than its rights.
+_KEEP = r"""
+import os, shutil, sys
+tree, work, target = sys.argv[1:]
+kept = 0
+for folder, dirs, names in os.walk(work):
+    dirs[:] = [name for name in dirs if name not in (".git", "__pycache__")]
+    inside = os.path.relpath(folder, work)
+    for name in names:
+        path = os.path.join(folder, name)
+        now = os.lstat(path)
+        try:
+            before = os.lstat(os.path.join(tree, inside, name))
+            if (before.st_size, before.st_mtime_ns) == (now.st_size, now.st_mtime_ns):
+                continue
+        except OSError:
+            pass
+        if not os.path.isfile(path):
+            continue
+        there = os.path.normpath(os.path.join(target, inside, name))
+        os.makedirs(os.path.dirname(there), exist_ok=True)
+        try:
+            shutil.copyfile(path, there)
+        except shutil.SameFileError:
+            pass
+        kept += 1
+print(kept)
+"""
+
+
 class Mounted:
     """A folder of a job's bucket while it is mounted, and what was in it
     when the job started."""
@@ -1569,6 +1612,19 @@ class Mounted:
             self.process.wait()
         subprocess.run(["fusermount3", "-u", "-z", self.path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL)
+
+    def keep(self, tree: str, work: str, folder: str, identity: Optional[Tuple[int, int]], seconds: float) -> int:
+        """Copy into the mount's ``folder`` what the job made or changed in
+        ``work``, its copy of ``tree``; how many files. With the bucket out of
+        reach the copy ends with the tool, which :meth:`_within` ends."""
+        with self._within(seconds):
+            done = subprocess.run([sys.executable, "-I", "-c", _KEEP, tree, work, os.path.join(self.path, folder)],
+                                  env={"PATH": self.env["PATH"]}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, **as_user(identity))
+        if done.returncode != 0:
+            said = done.stderr.decode("utf-8", "replace").strip().splitlines()
+            raise RuntimeError("what the script wrote could not be copied there: %s" % (said[-1] if said else "ended"))
+        return int(done.stdout)
 
     def close(self, seconds: float) -> Optional[str]:
         """Unmount with everything the job wrote in the bucket, within
@@ -2536,7 +2592,10 @@ class Running:
                     dead = kill_user(self.identity, spare)
                     while not dead and time.monotonic() < until:
                         dead = kill_user(self.identity, spare)
-                    problem = self.mounted.close(UNMOUNT_SECONDS)
+                    lost = self._keep_files()
+                    # Unmounted whatever became of the copy; its reason first.
+                    left = self.mounted.close(UNMOUNT_SECONDS)
+                    problem = lost or left
                     if not dead and not problem:
                         problem = "processes the job left could not be killed, and may have written after the last sync"
                 except Exception as exc:
@@ -2546,6 +2605,21 @@ class Running:
                         problem, self.hidden)
                     log("job %d: %s" % (self.id, self.unmount_problem))
             return self.unmount_problem
+
+    def _keep_files(self) -> Optional[str]:
+        """Put in the job's folder what its script left where it ran; why not,
+        when it could not be. Only of a script that ended well."""
+        if getattr(self, "code", None) is None or not self.mount.folder:
+            return None
+        if self.stop_requested_at is not None or self.process.poll() != 0:
+            return None
+        try:
+            kept = self.mounted.keep(os.path.join(self.code["root"], self.code["commit"]),
+                                     os.path.join(self.job_dir, "work"), self.mount.folder, self.identity, KEEP_SECONDS)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return str(exc)
+        log("job %d: %d file(s) its script wrote are in %s" % (self.id, kept, self.mount.folder))
+        return None
 
     def hurry(self) -> None:
         """Have the job's folder unmounted sooner, also when that is already

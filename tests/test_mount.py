@@ -14,6 +14,7 @@ FUSE and no bucket are needed.
 
 import errno
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -170,6 +171,53 @@ def test_every_file_the_job_wrote_is_synced_before_the_unmount(tool, tmp_path, m
     assert sorted(synced) == ["b", "new/deep/a", "new/moved", "old/appended"]
     # It ended by itself, with all it had to upload: it was not killed.
     assert not tool.up.exists() and process.poll() == 0
+
+
+@posix
+def test_what_a_script_writes_where_it_runs_is_kept(tool, tmp_path):
+    """The script names no folder: what it made or changed is found."""
+    tree, work = tmp_path / "tree", tmp_path / "work"
+    (tree / "src").mkdir(parents=True)
+    for name in ("prepare.py", "src/vocab.txt", "src/same.txt"):
+        (tree / name).write_text("as it was")
+        os.utime(tree / name, (1, 1))
+    shutil.copytree(tree, work)
+    (work / "data" / "deep").mkdir(parents=True)
+    (work / "data" / "deep" / "input.txt").write_text("made")
+    (work / "src" / "vocab.txt").write_text("changed!!")
+    (work / "elsewhere").symlink_to(tmp_path / "nowhere")
+    for hidden in (".git", "__pycache__"):
+        (work / hidden).mkdir()
+        (work / hidden / "x").write_text("not a result")
+    mounted = _mounted(tool)
+    assert mounted.keep(str(tree), str(work), "tokens", None, 10) == 2
+    kept = {str(path.relative_to(tool.data / "tokens")): path.read_text()
+            for path in (tool.data / "tokens").rglob("*") if path.is_file()}
+    assert kept == {"data/deep/input.txt": "made", "src/vocab.txt": "changed!!"}
+    assert mounted.close(10) is None
+
+
+@posix
+def test_a_copy_that_fails_says_why(tool, tmp_path):
+    (tmp_path / "work").mkdir()
+    (tmp_path / "work" / "a").write_text("a")
+    mounted = _mounted(tool)
+    (tool.data / "tokens").write_text("a file where the folder should be")
+    with pytest.raises(RuntimeError, match="could not be copied there: .*Error"):
+        mounted.keep(str(tmp_path / "tree"), str(tmp_path / "work"), "tokens", None, 10)
+    mounted.close(10)
+
+
+@pytest.mark.parametrize("code, stopped, kept", [(0, None, True), (1, None, False), (0, 1.0, False)])
+def test_only_a_script_that_ended_well_has_its_files_kept(code, stopped, kept):
+    running = smith.Running.__new__(smith.Running)
+    running.id, running.identity, running.job_dir, running.stop_requested_at = 7, (1, 1), "job", stopped
+    running.code, running.mount = {"root": "code", "commit": "abc"}, smith.Mount("data", "/data", "tokens")
+    running.process, asked = types.SimpleNamespace(poll=lambda: code), []
+    running.mounted = types.SimpleNamespace(keep=lambda *given: asked.append(given) or 1)
+    assert running._keep_files() is None
+    assert asked == ([(os.path.join("code", "abc"), os.path.join("job", "work"), "tokens", (1, 1),
+                       smith.KEEP_SECONDS)] if kept else [])
 
 
 @posix

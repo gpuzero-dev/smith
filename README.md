@@ -167,6 +167,10 @@ fails saying what is missing:
 docker run --device /dev/fuse --cap-add SYS_ADMIN ... smith
 ```
 
+A repository's script need not know of it: when it ends well, every file it made
+or changed in its working folder is copied into `folder` under the same path. Its
+home and its temporary folder are not kept.
+
 A write there is in the bucket after `fsync`, not after `close`. When the job
 ends smith syncs every file it wrote, unmounts, and only then reports the end: a
 file that did not reach the bucket fails the job, and the message names it.
