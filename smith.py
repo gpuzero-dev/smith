@@ -69,6 +69,35 @@ bucket's keys come from the environment, ``MOONCLIP_S3_ACCESS_KEY`` and
 that bucket is given them, and Moonclip, which writes the store, reads them
 there (GPU-267). No other job is (GPU-530).
 
+**A folder of the job's bucket, mounted.** A job that brings its own
+``storage`` may also say ``mount``: ``prefix``, a folder under the storage's
+own; ``path``, where the job finds it, a folder at the root of this machine
+that is not there or is empty; and ``folder``, one made inside it for the job
+to write in. It is mounted with tigrisfs before the job starts, and what the
+job reads and writes there are the bucket's objects. The process that mounts
+runs as root and has the keys in its own environment, so it needs a machine
+with FUSE and a job user of its own (``SMITH_JOB_USER``), which can neither
+read them there nor kill it.
+
+The end of such a job is not said before its files are in the bucket. The
+tool uploads behind the job's back: ``close`` answers before the object
+exists, and with the bucket out of reach the unmount and the tool itself
+still end with 0, the data lost. Only ``fsync`` waits, and fails. So once the
+job's processes are gone this agent syncs every file that is new or changed
+since the job started, unmounts, and waits for the tool to exit; where a file
+of before is no longer there, it mounts the folder once more to see that the
+bucket has let it go. Whatever goes wrong fails the job, naming the file; a
+job that had failed or was stopped is unmounted the same way and keeps its
+own reason, with that one after it.
+
+**One job, and out.** With ``once`` (``SMITH_ONCE=1``) this agent takes one
+job and exits with 0 when it is over, however the job ended, for a machine
+started for that job and given back when its process ends. It leaves once the
+job's end is reported, its output sent and ``ravex ship`` done, or
+:data:`ONCE_LEAVE_SECONDS` after the job if the backend does not take them;
+a rendezvous it serves goes with it. Until it is given a job it asks as
+always.
+
 **What a job is not given (GPU-530).** No variable of this agent's whose
 name has a part ``KEY``, ``SECRET``, ``TOKEN``, ``PASSWORD`` or
 ``CREDENTIALS`` reaches the job, ``ravex ship`` or the kernels' push: not
@@ -124,7 +153,8 @@ printed by the script is replaced by its name before it leaves the machine.
 **Stopping.** A job cancelled on the backend is noticed at the next report, and
 the process is interrupted the way Ctrl-C would: Ravex sees a
 ``KeyboardInterrupt``, writes its final checkpoint and records the run as
-``interrupted``. One that has not exited a minute later is killed. - its whole
+``interrupted``. One that has not exited after ``stop_grace_seconds``
+(``SMITH_STOP_GRACE_SECONDS``, 30 minutes) is killed - its whole
 process group, with or without a backend to hear of it. The agent stops its
 job the same way, and waits for it, when it is itself told to stop
 (``SIGTERM``: ``docker stop``, a machine being given back): the job is in a
@@ -215,8 +245,10 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 import urllib.error
@@ -239,7 +271,9 @@ REPORT_SECONDS = 4.0
 #: vast.ai), and the run kept only its previous checkpoint. The node stays
 #: the job's until the process exits, so this is paid for; it bounds a job
 #: that ignores the interrupt. A provider taking the machine back ends it at
-#: its own notice whatever this says.
+#: its own notice whatever this says, and where that notice is shorter
+#: ``SMITH_STOP_GRACE_SECONDS`` makes this fit in it: the job's files are
+#: unmounted, and its end reported, only after the kill.
 STOP_GRACE_SECONDS = 30 * 60.0
 
 #: Why a job was told to stop, as the log says it and, for the first, as the
@@ -279,6 +313,26 @@ POLL_MOST_SECONDS = 30.0
 LOGS_WAIT_MOST = 30.0
 
 TIMEOUT = 10.0
+
+#: What mounts a folder of a job's bucket, and the device it does it with.
+MOUNT_TOOL = "tigrisfs"
+FUSE_DEVICE = "/dev/fuse"
+
+#: How long a mount may take to come up, and then how long the list of what
+#: is in it, which the tool would otherwise ask an unreachable bucket for ever.
+MOUNT_SECONDS = 30.0
+MOUNT_LIST_SECONDS = 300.0
+
+#: How long the job's files may take to reach the bucket once it is over. The
+#: tool holds at most about half a gigabyte not uploaded yet, so this is for
+#: a slow link. A job that was stopped gets less: whoever stopped the machine
+#: may take it away five minutes later, and the end still has to be reported.
+UNMOUNT_SECONDS = 600.0
+UNMOUNT_STOPPED_SECONDS = 140.0
+
+#: How long an agent that runs one job waits, once it is over, for the
+#: backend to take its output and its metrics.
+ONCE_LEAVE_SECONDS = 300.0
 
 #: The image this agent runs in, as the build that made it named it
 #: (``SMITH_IMAGE``, set in Dockerfile.gpu); empty outside one. Written at the
@@ -464,6 +518,10 @@ _RELATIVE = re.compile(r"^(?!/)(?!.*\.\.)[A-Za-z0-9_./-]{1,200}\.py$")
 #: ``fullmatch`` like the others, since ``$`` alone also matches before a
 #: final newline.
 _PARAM = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
+#: What a folder of a bucket may be, and one name of it: none starts with a
+#: dash or a dot, so it is never an option of the mount's nor a way out.
+_NAME = r"[A-Za-z0-9_][A-Za-z0-9._-]*"
+_FOLDER = re.compile(r"%s(?:/%s)*" % (_NAME, _NAME))
 
 #: Every job runs this first, as its own process (GPU-523): make the
 #: environment its template asks for (``environment.py``), check the GPUs
@@ -932,6 +990,11 @@ class Config:
     #: agent's own: see "The job's own user" above. Empty runs the job as
     #: this agent's user, which is what a person's own machine does.
     job_user: str = ""
+    #: Whether it takes one job and exits when that is over (see "One job, and
+    #: out" above).
+    once: bool = False
+    #: How long a job asked to stop has before it is killed.
+    stop_grace: float = STOP_GRACE_SECONDS
 
     @classmethod
     def load(cls, path: str) -> "Config":
@@ -1012,6 +1075,9 @@ class Config:
             min_free_gb=max(0.0, float(env("SMITH_MIN_FREE_GB") or raw.get("min_free_gb", 0) or 0)),
             price_per_hour=float(env("SMITH_PRICE_PER_HOUR") or raw.get("price_per_hour", 0) or 0) or None,
             job_user=str(env("SMITH_JOB_USER") or raw.get("job_user") or ""),
+            once=str(env("SMITH_ONCE") or raw.get("once", False)).lower() in ("true", "1", "yes"),
+            stop_grace=max(0.0, float(env("SMITH_STOP_GRACE_SECONDS")
+                                      or raw.get("stop_grace_seconds", STOP_GRACE_SECONDS))),
         )
         try:
             job_identity(config)
@@ -1281,6 +1347,224 @@ class Bucket:
             if self.session_token:
                 env["MOONCLIP_S3_SESSION_TOKEN"] = self.session_token
         return env
+
+
+# ─── a folder of the job's bucket, mounted ──────────────────────────
+
+
+@dataclass
+class Mount:
+    """The folder of its bucket a job asks to find mounted."""
+
+    prefix: str
+    path: str
+    folder: str = ""
+
+    @classmethod
+    def from_job(cls, table: Dict[str, Any]) -> "Mount":
+        """The mount a backend asked for with a job, each part held to what it
+        may be before anything is mounted: this agent does it as root, and a
+        path that is somebody's folder would be hidden under the mount."""
+        prefix, path, folder = (str(table.get(key) or "") for key in ("prefix", "path", "folder"))
+        if not _FOLDER.fullmatch(prefix):
+            raise RuntimeError("%r is not a folder of a bucket this agent mounts" % prefix)
+        if folder and not _FOLDER.fullmatch(folder):
+            raise RuntimeError("%r is not a folder to make in a mount" % folder)
+        if not re.fullmatch("/" + _NAME, path):
+            raise RuntimeError("%r is not a place to mount at: a folder at the root, like /data" % path)
+        if os.path.lexists(path) and (os.path.islink(path) or not os.path.isdir(path) or os.listdir(path)):
+            raise RuntimeError("%s is in use on this machine; a mount takes a folder that is not there or is empty"
+                               % path)
+        return cls(prefix=prefix, path=path, folder=folder)
+
+
+def mount_command(bucket: Bucket, mount: Mount, identity: Tuple[int, int]) -> Tuple[List[str], Dict[str, str]]:
+    """The process that keeps the mount up, and the whole of its environment:
+    the bucket's keys are there, never on its command line, which any user
+    can read, and nothing else of this agent's is.
+
+    The files are the job user's, and the process stays root (``--setuid``):
+    by default it would become that user, and the job could kill it."""
+    folder = bucket.prefix_of(mount.prefix)
+    if not re.fullmatch(_NAME, bucket.bucket) or not _FOLDER.fullmatch(folder):
+        raise RuntimeError("%r is not a folder of a bucket this agent mounts" % ("%s:%s" % (bucket.bucket, folder)))
+    command = [MOUNT_TOOL, "-f", "--no-log-color", "--uid", str(identity[0]), "--gid", str(identity[1]),
+               "--setuid", "0", "--setgid", "0",
+               # In MB. By default it takes twice as much, from the job.
+               "--memory-limit", "512", "-o", "allow_other"]
+    if bucket.endpoint:
+        command += ["--endpoint", str(bucket.endpoint)]
+    if bucket.region:
+        command += ["--region", str(bucket.region)]
+    env = {"PATH": os.environ.get("PATH", os.defpath), "AWS_ACCESS_KEY_ID": bucket.access_key or "",
+           "AWS_SECRET_ACCESS_KEY": bucket.secret_key or ""}
+    if bucket.session_token:
+        env["AWS_SESSION_TOKEN"] = bucket.session_token
+    return command + ["%s:%s" % (bucket.bucket, folder), mount.path], env
+
+
+class Mounted:
+    """A folder of a job's bucket while it is mounted, and what was in it
+    when the job started."""
+
+    def __init__(self, bucket: Bucket, mount: Mount, identity: Tuple[int, int], log_path: str) -> None:
+        self.command, self.env = mount_command(bucket, mount, identity)
+        self.path = mount.path
+        self.log_path = log_path
+        self.process: Optional[subprocess.Popen] = None
+        for name, there in ((MOUNT_TOOL, shutil.which(MOUNT_TOOL)), ("fusermount3", shutil.which("fusermount3")),
+                            (FUSE_DEVICE, os.path.exists(FUSE_DEVICE))):
+            if not there:
+                raise RuntimeError("the job asks for a folder of its bucket mounted, and this machine cannot mount "
+                                   "one: it has no %s" % name)
+        os.makedirs(self.path, exist_ok=True)
+        #: Ends the tool when a step takes too long. A sync or a listing that
+        #: waits for the bucket cannot be interrupted from here, and fails at
+        #: once when the tool is gone.
+        watchdog = self._watchdog(MOUNT_SECONDS + MOUNT_LIST_SECONDS)
+        try:
+            self._open()
+            if mount.folder:
+                # As the job's user, whose folder it is: a link an earlier job
+                # left in the bucket is then followed with no more than its rights.
+                subprocess.run(["mkdir", "-p", "--", os.path.join(self.path, mount.folder)], check=True,
+                               stdin=subprocess.DEVNULL, **as_user(identity))
+            # shortcut: every name under the folder is listed before the job
+            # and after it, a minute or so for a million objects.
+            self.before = self.files()
+        except BaseException:
+            self._quietly_detach()
+            raise
+        finally:
+            watchdog.cancel()
+
+    def _watchdog(self, seconds: float) -> threading.Timer:
+        timer = threading.Timer(seconds, lambda: self.process is not None and self.process.kill())
+        timer.daemon = True
+        timer.start()
+        return timer
+
+    def _open(self) -> None:
+        """Start the tool, and wait for its mount to be there."""
+        with open(self.log_path, "ab") as out:
+            # A session of its own: a Ctrl-C in the agent's terminal would
+            # otherwise unmount the folder under a job that goes on.
+            self.process = subprocess.Popen(self.command, env=self.env, stdin=subprocess.DEVNULL, stdout=out,
+                                            stderr=subprocess.STDOUT, start_new_session=True)
+        deadline = time.monotonic() + MOUNT_SECONDS
+        while not os.path.ismount(self.path):
+            if self.process.poll() is not None or time.monotonic() > deadline:
+                with open(self.log_path, encoding="utf-8", errors="replace") as handle:
+                    said = redact(handle.read(), {key: value for key, value in self.env.items() if key != "PATH"})
+                said = said[-500:].strip()
+                raise RuntimeError("the mount of %s at %s did not come up: %s" % (self.command[-2], self.path, said))
+            time.sleep(0.05)
+
+    def files(self) -> Dict[str, Tuple[int, int]]:
+        """The regular files under the mount, each with its size and its time.
+        A folder that cannot be read is an error, not an empty one."""
+        def unreadable(exc: OSError) -> None:
+            raise exc
+
+        found = {}
+        for folder, _dirs, names in os.walk(self.path, onerror=unreadable):
+            for name in names:
+                info = os.lstat(os.path.join(folder, name))
+                if stat.S_ISREG(info.st_mode):
+                    found[os.path.join(folder, name)] = (info.st_size, info.st_mtime_ns)
+        return found
+
+    def _sync(self) -> List[str]:
+        """Have every file the job wrote in the bucket; the files of before
+        that are gone. By name as well as by size and time, because a file
+        that was only renamed keeps both.
+
+        A descriptor of this agent's covers what the job wrote through its
+        own, closed or not, and the file's new name: the tool syncs the file
+        and not the descriptor (measured with tigrisfs 1.2.1)."""
+        after = self.files()
+        for path, seen in after.items():
+            if self.before.get(path) != seen:
+                try:
+                    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                    try:
+                        os.fsync(descriptor)
+                    finally:
+                        os.close(descriptor)
+                except OSError as exc:
+                    # The first is enough: with the bucket out of reach each
+                    # of the others would wait for its own timeout.
+                    raise RuntimeError("%r did not reach the bucket: %s" % (path, exc.strerror)) from None
+        return [path for path in self.before if path not in after]
+
+    def _detach(self, deadline: float) -> None:
+        """Unmount, and wait for the tool to exit: it goes on uploading after
+        the unmount has answered. Past the deadline it is ended, and its
+        place freed whoever still holds it."""
+        if self.process is None:
+            return
+        while True:
+            done = subprocess.run(["fusermount3", "-u", self.path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE)
+            if done.returncode == 0:
+                break
+            if self.process.poll() is not None or time.monotonic() >= deadline:
+                self.process.kill()
+                self.process.wait()
+                subprocess.run(["fusermount3", "-u", "-z", self.path], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                raise RuntimeError("it could not be unmounted: %s" % done.stderr.decode("utf-8", "replace").strip())
+            time.sleep(0.2)
+        code = self.process.wait()
+        if code != 0:
+            raise RuntimeError("the mount ended with exit code %d" % code)
+
+    def close(self, seconds: float) -> Optional[str]:
+        """Unmount with everything the job wrote in the bucket, within
+        ``seconds``; what went wrong otherwise, the first thing that did.
+        No process of the job's may be left to write there."""
+        assert self.process is not None
+        if self.process.poll() is not None:
+            code = self.process.poll()
+            self._quietly_detach()
+            return "the mount ended by itself during the job, with exit code %d" % code
+        deadline = time.monotonic() + seconds
+        watchdog = self._watchdog(seconds)
+        try:
+            try:
+                gone = self._sync()
+            except BaseException:
+                self._quietly_detach(deadline)
+                raise
+            self._detach(deadline)
+            watchdog.cancel()
+            if gone:
+                # Nothing is left to sync of a file that was removed, or of
+                # the old name of one that was renamed, and the tool drops a
+                # removal the bucket did not take without an error.
+                watchdog = self._watchdog(max(deadline - time.monotonic(), MOUNT_SECONDS))
+                try:
+                    self._open()
+                    now = self.files()
+                    back = [path for path in gone if path in now]
+                finally:
+                    self._quietly_detach(deadline)
+                if back:
+                    return "%r was removed, and is still in the bucket" % back[0]
+            return None
+        except (OSError, RuntimeError) as exc:
+            if time.monotonic() >= deadline:
+                return "%s (given up after %.0f seconds)" % (exc, seconds)
+            return str(exc)
+        finally:
+            watchdog.cancel()
+
+    def _quietly_detach(self, deadline: float = 0.0) -> None:
+        """Unmount after a failure, whose reason is the one to say."""
+        try:
+            self._detach(deadline)
+        except (OSError, RuntimeError) as exc:
+            log("%s: %s" % (self.path, exc))
 
 
 # ─── the backend ────────────────────────────────────────────────────
@@ -1632,9 +1916,17 @@ class Running:
         #: The port it serves the run's rendezvous on once its environment is
         #: ready, which the rendezvous needs Ravex from; None when it serves none.
         self.serve_port: Optional[int] = None
+        #: The folder of its bucket the job asked for, while it is mounted,
+        #: and once it no longer is, what went wrong with the files in it.
+        self.mount: Optional[Mount] = None
+        self.mounted: Optional[Mounted] = None
+        self.unmount_problem: Optional[str] = None
+        self._unmounting = threading.Lock()
         try:
             self._start(job, config)
         except BaseException:
+            # Mounted, for a job that then did not start.
+            self.unmount()
             # Started before the script, which dials it: a job that then
             # cannot start - a parameter that is no flag's name - left it
             # listening on the run's port with nobody to stop it (GPU-466).
@@ -1663,6 +1955,8 @@ class Running:
         #: (GPU-530), and what starts a process as that user.
         self.identity = job_identity(config)
         self.as_job = as_user(self.identity)
+        #: How long it has to stop before it is killed.
+        self.stop_grace = config.stop_grace
         #: With a user of its own, the job's own folder, the one place under
         #: the runs it may write besides its store: its home and its caches.
         #: Everything else under the runs - the environments, the checkouts
@@ -1685,7 +1979,7 @@ class Running:
         # and a model of a few billion parameters takes longer than that to
         # write its last checkpoint: the grace this agent gives the job is the
         # grace torchrun gives the ranks (GPU-619, GPU-509).
-        env["TORCH_ELASTIC_SHUTDOWN_TIMEOUT"] = str(int(STOP_GRACE_SECONDS))
+        env["TORCH_ELASTIC_SHUTDOWN_TIMEOUT"] = str(int(config.stop_grace))
         outer = job.get("outer") or {}
         #: This node's store inside the run's, on a run trained by several.
         self.member = str(outer.get("member") or "")
@@ -1698,6 +1992,15 @@ class Running:
         # it - the job's owner's own - or else this agent's.
         own = Bucket.from_job(job["storage"]) if job.get("storage") else None
         bucket = own if own is not None else config.storage
+        if job.get("mount"):
+            if own is None:
+                raise RuntimeError("the job asks for a folder of its bucket mounted, and brought no bucket (storage)")
+            if self.identity is None:
+                # As this agent's own user the job could read the bucket's
+                # keys in the mount's environment, and end it.
+                raise RuntimeError("the job asks for a folder of its bucket mounted, and this agent mounts one only "
+                                   "for a job user of its own (SMITH_JOB_USER)")
+            self.mount = Mount.from_job(job["mount"])
         # What is this agent's alone is not in the job's environment
         # (``without_secrets``, GPU-465, GPU-530). Its token: the run is given
         # it as RAVEX_METRICS_TOKEN, where it is needed, and nowhere else. Its
@@ -1989,6 +2292,10 @@ class Running:
             extra["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             extra["start_new_session"] = True
+        if self.mount is not None:
+            assert own is not None and self.identity is not None
+            self.mounted = Mounted(own, self.mount, self.identity,
+                                   os.path.join(logs, "job-%d.mount.log" % self.id))
         # Opened last, and closed when the start fails (GPU-619): a job that
         # could not start left its log open in the agent for good.
         self._log = open(self.log_path, "ab")
@@ -2126,8 +2433,8 @@ class Running:
                     os.killpg(self.process.pid, signal.SIGTERM)
             except OSError:
                 pass
-        elif now - self.stop_requested_at > STOP_GRACE_SECONDS and self.process.poll() is None:
-            log("job %d did not stop within %.0fs; killing it" % (self.id, STOP_GRACE_SECONDS))
+        elif now - self.stop_requested_at > self.stop_grace and self.process.poll() is None:
+            log("job %d did not stop within %.0fs; killing it" % (self.id, self.stop_grace))
             self.kill()
 
     def kill(self) -> None:
@@ -2156,6 +2463,28 @@ class Running:
         # rendezvous, which the other nodes still need (GPU-530).
         rendezvous = getattr(self, "rendezvous", None)
         kill_user(getattr(self, "identity", None), (rendezvous.pid,) if rendezvous is not None else ())
+
+    def unmount(self) -> Optional[str]:
+        """Unmount the job's folder with everything it wrote in the bucket;
+        None, or why not all of it may be there. Once: whoever asks while it
+        is going on waits for it, and has the same answer."""
+        with self._unmounting:
+            if self.mounted is not None:
+                mounted, self.mounted = self.mounted, None
+                try:
+                    # Whatever the job left behind could still be writing, and
+                    # a file held open keeps the folder from being unmounted.
+                    rendezvous = self.rendezvous
+                    kill_user(self.identity, (rendezvous.pid,) if rendezvous is not None else ())
+                    problem = mounted.close(UNMOUNT_SECONDS if self.stop_requested_at is None
+                                            else UNMOUNT_STOPPED_SECONDS)
+                except Exception as exc:
+                    problem = str(exc)
+                if problem:
+                    self.unmount_problem = "the job's files may not all be in its bucket: %s" % redact(
+                        problem, self.hidden)
+                    log("job %d: %s" % (self.id, self.unmount_problem))
+            return self.unmount_problem
 
     def tail(self, lines: int = 6) -> str:
         """The end of the output: on a failure, usually the line that says why.
@@ -2302,15 +2631,39 @@ class Agent:
         self.reconciled = False
         #: The user jobs run as, when not this agent's (GPU-530).
         self.identity = job_identity(config)
+        #: Whether it was given a job, the only one it takes with ``once``, and
+        #: once that is over, when it leaves whatever is still to be sent.
+        self.took = False
+        self.leave_by: Optional[float] = None
+
+    def over(self) -> bool:
+        """Whether an agent that runs one job has nothing left to do: the
+        job's end is reported, and its output, its metrics and its kernels are
+        sent, or have had long enough. The machine is paid for until then."""
+        if not self.took or self.current is not None:
+            return False
+        if self.leave_by is None:
+            self.leave_by = time.monotonic() + ONCE_LEAVE_SECONDS
+        left = bool(self.tails or self.to_ship or self.shipping is not None or self.pushing)
+        if left and time.monotonic() < self.leave_by:
+            return False
+        log("the one job of this agent is over; leaving%s"
+            % (", with output or metrics the backend did not take" if left else ""))
+        if self.serving is not None:
+            self.serving.stop_rendezvous()
+        return True
 
     def takes_jobs(self) -> bool:
-        """Whether to claim a job: not with a fault.
+        """Whether to claim a job: not with a fault, nor a second one when
+        it takes only one.
 
         With a job user of its own, not while what a finished job left -
         ``ravex ship``, its kernels' push - still runs as that user either
         (GPU-530): each runs that job's Python, and beside the next job,
         under the same uid, it could read that job's environment. The next
         job starts by killing every process of that user."""
+        if self.config.once and self.took:
+            return False
         if self.identity is not None and (
             self.shipping is not None or any(process.poll() is None for process in self.pushing)
         ):
@@ -2527,6 +2880,7 @@ class Agent:
         )
         if not job:
             return
+        self.took = True
         if self.serving is not None:
             self.serving.stop_rendezvous()
             self.serving = None
@@ -2542,6 +2896,25 @@ class Agent:
         self.current.last_report = time.monotonic()
         self.tails.extend(self.current.outputs)
         self.report(self.current.id, "running", run_id=self.current.run_id)
+
+    def _unmount(self, running: Running) -> Optional[str]:
+        """Unmount what the job had mounted, if it did, and why its files may
+        not all be in the bucket. This agent is still heard meanwhile: a last
+        upload can take minutes, and a backend gives back a machine that has
+        gone silent."""
+        if getattr(running, "mount", None) is None:
+            return None
+        answer: List[Optional[str]] = []
+        unmounting = threading.Thread(target=lambda: answer.append(running.unmount()))
+        unmounting.start()
+        while True:
+            unmounting.join(POLL_SECONDS)
+            if not unmounting.is_alive():
+                return answer[0]
+            try:
+                self.beat()
+            except (Unreachable, RuntimeError):
+                pass
 
     def watch(self) -> None:
         running = self.current
@@ -2565,6 +2938,7 @@ class Agent:
             if running.rendezvous is not None:
                 self.serving = running
                 log("job %d ended; still serving its run's rendezvous for the other nodes" % running.id)
+            problem = self._unmount(running)
             for output in running.outputs:
                 output.done = True
             self.send_logs()
@@ -2577,6 +2951,9 @@ class Agent:
                 state, message = "failed", fault
             else:
                 state, message = "failed", "exit code %d\n%s" % (code, running.tail())
+            if problem:
+                # What the job itself ended with comes first, where it failed.
+                state, message = "failed", "%s\n%s" % (message, problem) if message else problem
             log("job %d %s (exit code %d)" % (running.id, "stopped" if running.stop_requested_at else state, code))
             try:
                 self._report_until_heard(running.id, state, message, running.run_id)
@@ -2642,6 +3019,7 @@ class Agent:
                 # A second call kills a job still there after the grace.
                 running.stop(reason)
             running.close()
+            self._unmount(running)
             log("job %d stopped" % running.id)
         for serving in (self.serving, running):
             if serving is not None and getattr(serving, "rendezvous", None) is not None:
@@ -2660,8 +3038,11 @@ class Agent:
         self.logs_after = 0.0
         self.send_logs()
         self.current = None
+        # Already unmounted by ``stop_job``: this is what it found.
+        problem = self._unmount(running)
+        message = "the machine running it was stopped" + ("\n" + problem if problem else "")
         try:
-            self.report(running.id, INTERRUPTED, "the machine running it was stopped", running.run_id)
+            self.report(running.id, INTERRUPTED, message, running.run_id)
         except (Unreachable, RuntimeError) as exc:
             log("job %d: its end could not be reported (%s)" % (running.id, exc))
 
@@ -2704,6 +3085,11 @@ class Agent:
                 self._forget_ship(store)
                 if not first:
                     log("what %s had left reached the backend" % store)
+            elif code == 2 and self.config.once:
+                # Not a run's store: the script did not use Ravex, and there
+                # will never be anything to send. An agent that leaves when
+                # this is done would otherwise wait for it all it may.
+                self._forget_ship(store)
             elif time.monotonic() - self.ship_failing.setdefault(store, time.monotonic()) > SHIP_GIVE_UP_SECONDS:
                 # Not for ever (GPU-619): a store whose token was revoked, or
                 # whose environment is gone, started a process every half
@@ -2853,6 +3239,8 @@ class Agent:
             # start, and it is exactly the work to do while there is none.
             self.send_logs()
             self.keep_stopping()
+            if self.config.once and self.over():
+                return
             if time.monotonic() - polled < every:
                 # The output every half second, everything else every poll.
                 time.sleep(LOG_SECONDS)

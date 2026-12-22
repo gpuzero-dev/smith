@@ -18,6 +18,16 @@ ENV PYTHONUNBUFFERED=1     PIP_DISABLE_PIP_VERSION_CHECK=1     PIP_NO_CACHE_DIR=
 # release at least two weeks old; Dependabot reads no pin in a RUN line.
 RUN pip install uv==0.13.8
 
+# What mounts a folder of a job's bucket (smith.py, "A folder of the job's
+# bucket, mounted"): fuse3 for fusermount3, and tigrisfs, by version and by
+# the sha256 of its release for x86-64, since it runs as root with the job's
+# keys. The container needs FUSE for it: --device /dev/fuse --cap-add SYS_ADMIN.
+RUN apt-get update && apt-get install -y --no-install-recommends fuse3 && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL -o /tmp/tigrisfs.tar.gz https://github.com/tigrisdata/tigrisfs/releases/download/v1.2.1/tigrisfs_1.2.1_linux_amd64.tar.gz \
+    && echo "9fd6e7a9f3e7d86571ea55c66459205e94dfa5f6a25887d7e95c0a46f7641ed4  /tmp/tigrisfs.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/tigrisfs.tar.gz -C /usr/local/bin --no-same-owner tigrisfs \
+    && rm /tmp/tigrisfs.tar.gz
+
 # Every job runs as `job`, never root (GPU-403) and never smith's own user
 # (GPU-530): a script is code from a repository, and a dependency of it that
 # misbehaves could otherwise do what root can here, or - as smith's user -

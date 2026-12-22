@@ -155,6 +155,22 @@ job's store goes there instead of the agent's own bucket, the keys reach only
 its process (as `MOONCLIP_S3_*`), and they are kept out of what is sent back like
 secrets.
 
+With its `storage` a job may also carry `mount`, an object of `prefix`, `path`
+and `folder`: the folder `prefix`, under the storage's own prefix, is mounted at
+`path` (`/data`: a folder at the root that is not there or is empty) before the
+job starts, and `folder` is made inside it, the job user's. smith uses
+[tigrisfs](https://github.com/tigrisdata/tigrisfs), which the CPU image has; the
+machine needs FUSE and `SMITH_JOB_USER`, and a job asking for a mount elsewhere
+fails saying what is missing:
+
+```bash
+docker run --device /dev/fuse --cap-add SYS_ADMIN ... smith
+```
+
+A write there is in the bucket after `fsync`, not after `close`. When the job
+ends smith syncs every file it wrote, unmounts, and only then reports the end: a
+file that did not reach the bucket fails the job, and the message names it.
+
 A claimed job that is one node's part of a run trained on several (Ravex's
 outer loop) carries `outer`: `member`, the name of this node's store inside the
 run's; `token`, the run's `RAVEX_JOB_TOKEN`, set in the job's environment and
@@ -203,6 +219,14 @@ job makes again when it needs it - template environments, Ravex release trees,
 repositories' checkouts, the logs of jobs already sent - the least recently
 used first, until there is that much. Never a run's store, and never what a
 finished job's process still uses.
+`SMITH_ONCE=1` (`once = true` in the file; off by default): smith takes one job
+and exits with 0 when it is over, however the job ended, once its end is
+reported, its output sent and `ravex ship` done, or five minutes later if the
+backend does not take them. Until it is given a job it keeps asking.
+`SMITH_STOP_GRACE_SECONDS` (`stop_grace_seconds`; 1800): how long a job that was
+asked to stop has before it is killed. Where whoever stops the machine takes it
+away sooner than that, set it lower: a mounted folder is unmounted, in up to
+140 seconds, only after the job is gone.
 `SMITH_IMAGE`, which the GPU image sets to its own tag, is written as the first
 line of every job's output: `[smith] image ghcr.io/.../smith-gpu:<commit>`.
 

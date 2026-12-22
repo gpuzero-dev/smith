@@ -129,7 +129,7 @@ def test_a_stopped_job_gets_minutes_for_its_final_checkpoint_then_is_killed(monk
     killed = []
     job = types.SimpleNamespace(
         id=7, process=types.SimpleNamespace(poll=lambda: None, pid=1),
-        stop_requested_at=None, stop_reason=None, kill=lambda: killed.append(True),
+        stop_requested_at=None, stop_reason=None, stop_grace=smith.STOP_GRACE_SECONDS, kill=lambda: killed.append(True),
     )
     monkeypatch.setattr(smith.os, "killpg", lambda *_args: None, raising=False)
     monkeypatch.setattr(smith.os, "kill", lambda *_args: None)
