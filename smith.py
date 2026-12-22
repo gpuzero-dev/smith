@@ -2954,25 +2954,24 @@ class Agent:
         )
         if not job:
             return
+        self.starting = int(job["id"])
         self.took = True
         if self.serving is not None:
             self.serving.stop_rendezvous()
             self.serving = None
-        self.starting = int(job["id"])
         try:
             cancelled = self._start(job)
         except Exception as exc:
             log("job %d cannot start: %s" % (job["id"], exc))
-            self.starting = None
             # Until heard, like the end of a job that ran (GPU-530): a 5xx or no
             # answer here left the job "claimed" for good, since only a start
             # of the agent closes what it holds.
             self._report_until_heard(int(job["id"]), "failed", "the agent could not start it: %s" % exc, None)
             return
-        self.starting = None
         if self.current is None:
             self._report_until_heard(int(job["id"]), "failed", "stopped on request", None)
             return
+        self.starting = None
         if cancelled:
             self.current.stop()
         self.current.last_report = time.monotonic()
@@ -3009,30 +3008,42 @@ class Agent:
         backend cancels the job or this machine is told to stop, and has to
         bring ``work`` to its end, which is waited for either way."""
         ended: List[Tuple[Any, Optional[BaseException]]] = []
+        #: Waited on instead of the thread: a SIGTERM raised inside its
+        #: ``join`` has Python 3.11 and 3.12 take a live thread for an ended
+        #: one, and this agent left with the mount still being cleaned up.
+        done = threading.Event()
 
         def run() -> None:
             try:
                 ended.append((work(), None))
             except BaseException as exc:
                 ended.append((None, exc))
+            finally:
+                done.set()
 
         worker = threading.Thread(target=run)
-        worker.start()
         told: Optional[Terminated] = None
-        cancelled = False
-        while worker.is_alive():
+        asked = cancelled = over = False
+        while not over:
+            # The start and every wait are inside, so that no SIGTERM leaves
+            # without ``stopped``.
             try:
-                worker.join(POLL_SECONDS)
-                if worker.is_alive():
-                    self.beat()
-                    if not cancelled and self._cancelled(job_id, run_id):
-                        cancelled = True
-                        stopped()
+                if not asked:
+                    asked = True
+                    worker.start()
+                # With no ident after a wait, the SIGTERM came before the start.
+                while not done.wait(POLL_SECONDS) and worker.ident is not None:
+                    try:
+                        self.beat()
+                        if not cancelled and self._cancelled(job_id, run_id):
+                            cancelled = True
+                            stopped()
+                    except (Unreachable, RuntimeError):
+                        pass
+                over = True
             except Terminated as exc:
                 told = exc
                 stopped()
-            except (Unreachable, RuntimeError):
-                pass
         if told is not None:
             raise told
         answer, failed = ended[0]
@@ -3109,8 +3120,10 @@ class Agent:
             for output in running.outputs:
                 output.done = True
             self.send_logs()
-            self.current = None
             state, message = self._end_of(running, code, problem)
+            # Before the job is let go: a SIGTERM in between still says its end.
+            self.ending = (running.id, state, message, running.run_id)
+            self.current = None
             log("job %d %s (exit code %d)" % (running.id, "stopped" if running.stop_requested_at else state, code))
             try:
                 self._report_until_heard(running.id, state, message, running.run_id)
@@ -3303,6 +3316,7 @@ class Agent:
         # The end of a job is the one report that must not be lost: without it
         # the backend shows a run as going forever.
         self.ending = (job_id, state, message, run_id)
+        self.starting = None
         if self.config.once and self.leave_by is None:
             self.leave_by = time.monotonic() + ONCE_LEAVE_SECONDS
         while True:

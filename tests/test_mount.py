@@ -14,6 +14,7 @@ FUSE and no bucket are needed.
 
 import errno
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -528,3 +529,103 @@ def test_a_mount_ended_to_free_its_job_is_said(tool):
     mounted = _mounted(tool)
     mounted.release()
     assert "did not answer" in mounted.close(10)
+
+
+@pytest.fixture
+def sigterm():
+    """A real SIGTERM, handled as ``main`` does, sent to this process: an
+    exception a signal raises inside ``Thread.join`` leaves Python 3.11 and
+    3.12 taking a live thread for one that ended."""
+    def terminated(_signal, _frame):
+        raise smith.Terminated()
+
+    before = signal.signal(signal.SIGTERM, terminated)
+    yield lambda after: threading.Timer(after, os.kill, (os.getpid(), signal.SIGTERM)).start()
+    signal.signal(signal.SIGTERM, before)
+
+
+@posix
+def test_a_real_sigterm_while_mounting_waits_for_the_cleanup(monkeypatch, sigterm):
+    cleaned = []
+
+    def start(stop):
+        assert stop.wait(10)
+        time.sleep(0.5)
+        cleaned.append(1)
+        raise RuntimeError("the mount was ended")
+
+    agent, _said, _beats = _starting(monkeypatch, start)
+    monkeypatch.setattr(smith, "POLL_SECONDS", 5.0)
+    sigterm(0.3)
+    with pytest.raises(smith.Terminated):
+        agent.take()
+    assert cleaned == [1], "it left before the mount was cleaned up"
+    assert agent.starting == 7
+
+
+@posix
+def test_a_real_sigterm_while_unmounting_waits_for_the_end_of_it(sigterm):
+    agent = _agent()
+    hurried, ended = threading.Event(), []
+
+    def unmount():
+        assert hurried.wait(10)
+        time.sleep(0.5)
+        ended.append(1)
+
+    running = types.SimpleNamespace(id=7, run_id="abc", mount=object(), hurry=hurried.set, unmount=unmount)
+    sigterm(0.3)
+    with pytest.raises(smith.Terminated):
+        agent._unmount(running)
+    assert ended == [1], "it left before the folder was unmounted"
+
+
+@pytest.mark.parametrize("started", [True, False])
+def test_a_stop_as_the_mount_begins_gives_it_up_too(monkeypatch, started):
+    cleaned = []
+
+    def start(stop):
+        assert stop.wait(10)
+        time.sleep(0.3)
+        cleaned.append(1)
+        raise RuntimeError("the mount was ended")
+
+    agent, _said, _beats = _starting(monkeypatch, start)
+    real = threading.Thread.start
+
+    def begin(thread):
+        monkeypatch.setattr(threading.Thread, "start", real)
+        if started:
+            real(thread)
+        raise smith.Terminated()
+
+    monkeypatch.setattr(threading.Thread, "start", begin)
+    with pytest.raises(smith.Terminated):
+        agent.take()
+    assert cleaned == ([1] if started else [])
+
+
+@pytest.mark.parametrize("starts, said", [(True, "finished"), (False, "interrupted")])
+def test_a_stop_just_before_the_end_is_reported_does_not_lose_it(monkeypatch, starts, said):
+    agent = _agent()
+    running = types.SimpleNamespace(
+        id=7, run_id="abc", mount=None, process=types.SimpleNamespace(poll=lambda: 0), stop_requested_at=None,
+        serve_when_ready=lambda: None, kill=lambda: None, close=lambda: None, fault=lambda: None, rendezvous=None,
+        outputs=[])
+
+    def told(*_args):
+        raise smith.Terminated()
+
+    agent._report_until_heard = told
+    if starts:
+        agent.current = running
+    else:
+        monkeypatch.setattr(agent.backend, "call", lambda *_args: {"id": 7})
+        monkeypatch.setattr(smith, "Running", lambda *_args: (_ for _ in ()).throw(RuntimeError("no")))
+    with pytest.raises(smith.Terminated):
+        agent.watch() if starts else agent.take()
+    reported = []
+    agent.report = lambda _id, state, *_args: reported.append((_id, state))
+    agent.stop_job(smith.CANCELLED)
+    agent.tell_stopped()
+    assert reported == [(7, said)]
