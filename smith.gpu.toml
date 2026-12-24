@@ -33,7 +33,7 @@ locks = "/app/runtime"
 [scripts]
 # `model` and `params`: see smith.docker.toml.
 spiral = { path = "ravex:examples/spiral.py", model = ["width"], params = { lr = 5e-3, steps = 3000 } }
-# What log_metrics costs a step on this card: ravex's bench, printed to the
+# What ravex.log costs a step on this card: ravex's bench, printed to the
 # job's output. Not a training run - it makes one small store per arm.
 metrics_cost = { path = "ravex:bench/metrics_cost.py", params = { steps = 600 } }
 # What quantizing an outer delta costs on this card - torch on CPU, torch on
