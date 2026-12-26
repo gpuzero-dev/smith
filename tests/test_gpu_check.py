@@ -216,3 +216,8 @@ def test_prepare_disk_check_warns_and_fails_when_below_min(tmp_path):
 def test_caches_includes_cuda_cache_path():
     assert ("cuda", "CUDA_CACHE_PATH", "torch") in smith.CACHES
     assert '("triton", "inductor", "tilelang", "cuda")' in smith._PREPARE
+
+
+def test_prepare_parallelizes_cache_pulls():
+    assert "concurrent.futures.ThreadPoolExecutor(max_workers=len(entries))" in smith._PREPARE
+    assert "SMITH_SKIP_UV_CACHE" in smith._PREPARE

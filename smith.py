@@ -588,7 +588,7 @@ _FOLDER = re.compile(r"%s(?:/%s)*" % (_NAME, _NAME))
 #: the job can then read and not write. Only then does the preparer drop to the job's
 #: user and become the training.
 _PREPARE = r"""
-import ast, base64, json, os, re, shutil, signal, subprocess, sys, time, urllib.request
+import ast, base64, concurrent.futures, json, os, re, shutil, signal, subprocess, sys, time, urllib.request
 
 # Every step says how long it took, from this process's start: the job's log
 # is the only place the time of a node's start can be read from, and its lines
@@ -658,10 +658,12 @@ def hand_over(path):
 # goes through every store in order, each adding what the directory lacks.
 def cache(action, python, names):
     stores = spec["cache_reads"] if action == "pull" else [spec["cache_store"]]
+    entries = [(name, directory, library) for name, directory, library in spec["caches"] if name in names]
+    if not entries:
+        return
     for store in [store for store in stores if store]:
-        for name, directory, library in spec["caches"]:
-            if name not in names:
-                continue
+        def _one(item):
+            name, directory, library = item
             since = time.monotonic()
             done = subprocess.run([python, spec["cache_script"], action, "--name", name, "--dir", directory,
                                    "--store", store, "--with", library],
@@ -671,6 +673,12 @@ def cache(action, python, names):
                     name, "used" if action == "pull" else "sent", time.monotonic() - since))
             else:
                 took("%s the %s cache" % ("pulled" if action == "pull" else "pushed", name), since)
+
+        if len(entries) <= 1:
+            _one(entries[0])
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(entries)) as pool:
+                list(pool.map(_one, entries))
 
 
 # The wheels the backend's builder compiled for this machine's key, from the
@@ -981,8 +989,26 @@ if spec["code"]:
         if wants:
             # Before the install, with this interpreter: the wheels are built
             # against what it has, which is what the new environment starts from.
-            cache("pull", python, ("uv",))
-            wheels_pull(python)
+            skip_uv_cache = os.environ.get("SMITH_SKIP_UV_CACHE", "").lower() in ("1", "true", "yes")
+            if skip_uv_cache:
+                wheels_pull(python)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    f_uv = pool.submit(cache, "pull", python, ("uv",))
+                    f_wheels = pool.submit(wheels_pull, python)
+                    f_uv.result()
+                    f_wheels.result()
+            def _sdist_wheels():
+                uv_dir = os.environ.get("UV_CACHE_DIR", "")
+                if not uv_dir or not os.path.isdir(uv_dir):
+                    return set()
+                return {
+                    os.path.join(folder, f)
+                    for folder, _dirs, files in os.walk(uv_dir)
+                    if os.sep + "sdists-" in folder
+                    for f in files if f.endswith(".whl")
+                }
+            uv_before = _sdist_wheels()
             venv = os.path.join(tree, ".smith-venv-" + flavour)
             if job_user:
                 # Built in the checkout, by the job's user, who builds what it
@@ -1014,7 +1040,8 @@ if spec["code"]:
                 # then only the wheels nobody publishes for this machine.
                 subprocess.run([shutil.which("uv") or "uv", "cache", "prune", "--ci", "-q"], stdin=subprocess.DEVNULL,
                                **as_job)
-                cache("push", python, ("uv",))
+                if not skip_uv_cache and (_sdist_wheels() - uv_before):
+                    cache("push", python, ("uv",))
                 wheels_report(python)
             if job_user:
                 # Nothing the install started is left to write them, and then

@@ -80,7 +80,9 @@ part exists.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -101,7 +103,7 @@ from typing import Any, Dict, List, Optional
 PIECE = 32 * 1024 * 1024
 
 #: Range requests in flight at once, across all the files.
-TRANSFERS = 16
+TRANSFERS = 24
 
 #: Tries per piece before its source is given up for that file.
 TRIES = 5
@@ -285,16 +287,95 @@ class Signed:
 Source = Any  # Plain or Signed
 
 
+_CLOSED_WHILE_IDLE = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, http.client.BadStatusLine)
+
+
+class _KeptConnections:
+    """One open HTTP/HTTPS connection per thread and host, reused across range pieces."""
+
+    def __init__(self) -> None:
+        self._local = threading.local()
+
+    def _held(self) -> Dict[tuple, http.client.HTTPConnection]:
+        held = getattr(self._local, "held", None)
+        if held is None:
+            held = self._local.held = {}
+        return held
+
+    def _drop(self, where: tuple) -> None:
+        conn = self._held().pop(where, None)
+        if conn is not None:
+            conn.close()
+
+    @contextlib.contextmanager
+    def open(self, url: str, headers: Dict[str, str]):
+        current = url
+        for _ in range(5):
+            parts = urllib.parse.urlsplit(current)
+            if parts.scheme not in ("https", "http"):
+                raise ValueError("unsupported URL scheme %r" % parts.scheme)
+            target = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+            where = (parts.scheme, parts.netloc)
+            while True:
+                held = self._held()
+                conn = held.get(where)
+                fresh = conn is None
+                if conn is None:
+                    kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+                    conn = held[where] = kind(parts.netloc, timeout=TIMEOUT)
+                try:
+                    conn.request("GET", target, headers=headers)
+                    response = conn.getresponse()
+                except _CLOSED_WHILE_IDLE:
+                    self._drop(where)
+                    if fresh:
+                        raise
+                    continue
+                except BaseException:
+                    self._drop(where)
+                    raise
+                break
+            if response.status in (301, 302, 303, 307, 308):
+                location = response.getheader("Location")
+                response.read()
+                if response.will_close:
+                    self._drop(where)
+                if not location:
+                    raise urllib.error.HTTPError(current, response.status, response.reason, response.headers, None)
+                current = urllib.parse.urljoin(current, location)
+                continue
+            if response.status >= 400:
+                response.read()
+                if response.will_close:
+                    self._drop(where)
+                raise urllib.error.HTTPError(current, response.status, response.reason, response.headers, None)
+            try:
+                yield response
+            except BaseException:
+                self._drop(where)
+                raise
+            if response.will_close or not response.isclosed():
+                self._drop(where)
+            return
+        raise urllib.error.URLError("too many redirects")
+
+
+_CONNECTIONS = _KeptConnections()
+
+
+@contextlib.contextmanager
 def _open(source: Source, first: Optional[int] = None, last: Optional[int] = None):
     """The answer of ``source`` for a range, or the whole file; a signed URL
     the bucket refused is signed again here, so no caller has to know."""
     while True:
         url = source.url()
-        request = urllib.request.Request(url, headers={"User-Agent": AGENT})
+        headers = {"User-Agent": AGENT}
         if first is not None:
-            request.add_header("Range", "bytes=%d-%d" % (first, last))
+            headers["Range"] = "bytes=%d-%d" % (first, last)
         try:
-            return urllib.request.urlopen(request, timeout=TIMEOUT)
+            with _CONNECTIONS.open(url, headers) as response:
+                yield response
+            return
         except urllib.error.HTTPError as exc:
             exc.close()
             if not source.renew(url, exc):
@@ -305,6 +386,7 @@ def _size(source: Source) -> int:
     """The file's size, from the first byte's range answer: ``Content-Range``
     says the whole size, and a HEAD is one more thing a CDN may refuse."""
     with _open(source, 0, 0) as response:
+        response.read()
         if response.status != 206:
             raise Unranged(str(source))
         total = response.headers.get("Content-Range", "").rpartition("/")[2]

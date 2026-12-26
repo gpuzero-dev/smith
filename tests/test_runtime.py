@@ -590,3 +590,61 @@ def test_fetch_hashes_in_worker_pool_and_rejects_mismatch(tmp_path, monkeypatch)
     with pytest.raises(OSError, match="could not be fetched"):
         runtime.fetch({"version": 1, "files": [bad_entry]}, str(out_dir))
     assert not (out_dir / bad_entry["name"]).exists()
+
+
+def test_kept_connections_reuses_connection_and_handles_idle_close(monkeypatch):
+    assert runtime.TRANSFERS == 24
+    created = []
+
+    class FakeResponse:
+        def __init__(self, status, body):
+            self.status = status
+            self.reason = "OK"
+            self.headers = {}
+            self.will_close = False
+            self._body = body
+            self._closed = False
+
+        def getheader(self, name, default=None):
+            return self.headers.get(name, default)
+
+        def read(self, n=-1):
+            self._closed = True
+            return self._body
+
+        def isclosed(self):
+            return self._closed
+
+    class FakeConn:
+        def __init__(self, host, timeout=None):
+            self.host = host
+            self.requests = 0
+            created.append(self)
+
+        def request(self, method, target, headers=None):
+            self.requests += 1
+            if len(created) == 1 and self.requests == 2:
+                raise ConnectionResetError("idle close")
+
+        def getresponse(self):
+            if len(created) == 2 and self.requests == 2:
+                return FakeResponse(403, b"")
+            return FakeResponse(206, b"ok")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(runtime.http.client, "HTTPSConnection", FakeConn)
+    kc = runtime._KeptConnections()
+    with kc.open("https://example.com/a", {}) as r1:
+        assert r1.status == 206 and r1.read() == b"ok"
+    # Second request on reused conn hits idle close, drops it, retries on fresh conn #2
+    with kc.open("https://example.com/b", {}) as r2:
+        assert r2.status == 206 and r2.read() == b"ok"
+    assert len(created) == 2
+    # Third request reuses conn #2 and sees 403 -> HTTPError
+    with pytest.raises(runtime.urllib.error.HTTPError) as exc_info:
+        with kc.open("https://example.com/c", {}):
+            pass
+    assert exc_info.value.code == 403
+    assert len(created) == 2
