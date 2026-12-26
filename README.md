@@ -111,7 +111,8 @@ on smith's own calls; the job's process calls with the job's token (below):
 |---|---|
 | `POST /api/agents/heartbeat` | smith is alive, with its name, hardware and the scripts it can run; `fault`, when its GPUs failed the check below |
 | `POST /api/jobs/claim` | the next queued job this node can run, or nothing; with a token set, the job carries `job_token`, a token for that job's own process |
-| `PATCH /api/jobs/{id}` | a job's state: running, finished, failed, and the run id |
+| `PATCH /api/jobs/{id}` | a job's state: running, finished, failed, and the run id; with a job's end, `model`, the files made of its weights (below) |
+| `POST /api/jobs/{id}/finish` | once a job's script has ended well or was stopped, before its end is reported: what to do with its run's store (below). A backend that knows nothing of it refuses, and nothing is done |
 | `POST /api/jobs/{id}/logs` | the job's output, numbered line by line |
 | `GET /api/jobs` | at start, jobs this node left running before a restart |
 | `POST /api/cache/{scope}` | only with `cache = "backend"`: `cache.py` asks it to sign each operation on the compiled-dependency cache, `global` (read) and `workspace` (read and write); see its `sign+https://` store. With the job's token |
@@ -187,6 +188,18 @@ starts, every file of each is copied where the script runs, under its path in it
 folder, so a script that reads `data/train.bin` finds it there. Of two at the same
 path the later folder's is kept, and the log says so; one that cannot be copied
 fails the job. It needs neither FUSE nor, for a repository's job, `SMITH_JOB_USER`.
+
+When a run whose store is in a bucket is over, smith asks what to keep of it,
+with `{"state": "finished"}` or `"stopped"`. The answer is `format`
+(`safetensors`, `pt` or null), `compact` and `keep`, a list of steps; an empty
+one leaves the store as it is. With a `format`, `export.py` writes the weights
+of the last checkpoint to `_models/<run id>/` beside the runs, and the job's end
+carries `model`: `{"step", "format", "files": [{"name", "size", "crc32"}]}`. With
+`compact`, the store is then reduced to its last checkpoint, the pinned ones and
+those at the steps of `keep`. It runs with the job's interpreter, as the job's
+user, for at most twenty minutes, and needs a Moonclip that has
+`write_tensors`. If anything goes wrong the run still ends as it ended, with
+every checkpoint kept, and its output says why.
 
 A claimed job that is one node's part of a run trained on several (Ravex's
 outer loop) carries `outer`: `member`, the name of this node's store inside the

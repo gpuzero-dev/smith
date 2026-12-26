@@ -259,6 +259,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -366,6 +367,11 @@ IMAGE = os.environ.get("SMITH_IMAGE", "").strip()
 CACHE_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache.py")
 #: What copies the folders of its bucket a job needs, run as the job's user.
 INPUTS_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "inputs.py")
+#: What makes a finished run's weights a file and reduces its store (GPU-644),
+#: run with the job's interpreter, as the job's user.
+EXPORT_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "export.py")
+#: The most that may take: the machine is paid for all the while.
+EXPORT_SECONDS = 20 * 60.0
 #: What makes a job's environment from its template (GPU-523), run as a
 #: script with this agent's own Python.
 #: Where the preparer finds the job's secrets, kept out of its own
@@ -2363,6 +2369,13 @@ class Running:
             raise RuntimeError("this agent does not know how to start a %r job" % job["mode"])
         env["RAVEX_STORAGE_PATH"] = store
         self.store = store
+        #: Where the store is in its bucket, with the keys, for ``export.py``;
+        #: empty when it is only on this machine.
+        self.storage_env = {name: value for name, value in env.items()
+                            if name.startswith(("RAVEX_STORAGE_", "MOONCLIP_S3_"))} if bucket is not None else {}
+        #: Beside the stores and not inside the run's own: a resume brings
+        #: down whatever is beside the checkpoints.
+        self.models_prefix = bucket.prefix_of("_models/%s" % self.run_id) if bucket is not None else ""
         if self.identity:
             self._hand_over(config, store)
         if job.get("config"):
@@ -2564,6 +2577,11 @@ class Running:
                 return str(json.load(handle)["python"])
         except (OSError, ValueError, KeyError):
             return None
+
+    def say(self, line: str) -> None:
+        """Add a line of this agent's to the end of the job's output."""
+        with open(self.log_path, "a", encoding="utf-8") as handle:
+            handle.write("smith: %s\n" % line)
 
     def fault(self) -> Optional[str]:
         """What the preparer found wrong with this machine: its GPUs."""
@@ -3014,8 +3032,11 @@ class Agent:
             return self.starting
         return next((tail.job_id for tail in self.tails), None)
 
-    def report(self, job_id: int, state: str, message: Optional[str] = None, run_id: Optional[str] = None) -> Dict[str, Any]:
+    def report(self, job_id: int, state: str, message: Optional[str] = None, run_id: Optional[str] = None,
+               model: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         body: Dict[str, Any] = {"state": state}
+        if model is not None:
+            body["model"] = model
         if message is not None:
             body["message"] = message
         if run_id is not None:
@@ -3167,12 +3188,14 @@ class Agent:
         return abandon.is_set()
 
     def _while_heard(self, work: Callable[[], Any], job_id: int, run_id: Optional[str],
-                     stopped: Callable[[], None]) -> Any:
+                     stopped: Callable[[], None], cancelled: bool = False) -> Any:
         """Do ``work`` in a thread, with this agent heard and the job reported
         meanwhile: a backend gives back a machine that has gone silent, and
         gives to another a job nobody names. ``stopped`` is called when the
         backend cancels the job or this machine is told to stop, and has to
-        bring ``work`` to its end, which is waited for either way."""
+        bring ``work`` to its end, which is waited for either way. With
+        ``cancelled`` the job was already, and only the machine being told to
+        stop is news."""
         ended: List[Tuple[Any, Optional[BaseException]]] = []
         #: Waited on instead of the thread: a SIGTERM raised inside its
         #: ``join`` has Python 3.11 and 3.12 take a live thread for an ended
@@ -3189,7 +3212,7 @@ class Agent:
 
         worker = threading.Thread(target=run)
         told: Optional[Terminated] = None
-        asked = cancelled = over = False
+        asked = over = False
         while not over:
             # The start and every wait are inside, so that no SIGTERM leaves
             # without ``stopped``.
@@ -3225,6 +3248,86 @@ class Agent:
         if hurry:
             running.hurry()
         return self._while_heard(running.unmount, running.id, running.run_id, running.hurry)
+
+    def _finish_store(self, running: Running, state: str) -> Optional[Dict[str, Any]]:
+        """Once a run is over, its weights as a file in its bucket and its
+        store reduced to the last checkpoint (GPU-644): what was uploaded, or
+        None. Asked of the backend, which knows whether the run goes on
+        elsewhere and what its person chose; one that knows nothing of it
+        refuses, and the store stays as it is.
+
+        Before the job's end is reported, so nobody else is given the run
+        while its store is being written. Whatever fails here fails alone: the
+        job ended as it ended, with every checkpoint still there."""
+        stopped = running.stop_requested_at is not None
+        if not getattr(running, "storage_env", None) or (state != "finished" and not stopped):
+            return None
+        python = running.python()
+        asked = self._asked_to_finish(running.id, "stopped" if stopped else state)
+        if python is None or not (asked.get("format") or asked.get("compact")):
+            return None
+        log("job %d: finishing its run's store" % running.id)
+        self.send_logs()
+        going: List[subprocess.Popen] = []
+        abandoned = threading.Event()
+
+        def abandon() -> None:
+            abandoned.set()
+            for process in going:
+                process.kill()
+
+        def work() -> Dict[str, Any]:
+            spec = {"store": running.store, "models": running.models_prefix, "format": asked.get("format"),
+                    "compact": bool(asked.get("compact")), "keep": asked.get("keep") or [],
+                    "scratch": os.path.join(running.job_dir, "tmp") if running.job_dir else self.config.runs}
+            with tempfile.TemporaryFile() as errors:
+                process = subprocess.Popen(
+                    [python, EXPORT_SCRIPT, json.dumps(spec)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=errors, env=dict(without_secrets(os.environ), **running.storage_env), **running.as_job)
+                going.append(process)
+                if abandoned.is_set():
+                    process.kill()
+                try:
+                    out, _ = process.communicate(timeout=EXPORT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+                    raise RuntimeError("it took more than %.0f minutes" % (EXPORT_SECONDS / 60)) from None
+                if abandoned.is_set():
+                    raise RuntimeError("it was stopped")
+                if process.returncode:
+                    errors.seek(0)
+                    said = errors.read().decode("utf-8", "replace").strip().splitlines()
+                    raise RuntimeError(said[-1] if said else "exit code %d" % process.returncode)
+            return json.loads(out.decode("utf-8").strip().splitlines()[-1])
+
+        try:
+            done = self._while_heard(work, running.id, running.run_id, abandon, cancelled=stopped)
+        except (RuntimeError, OSError, ValueError, IndexError, subprocess.SubprocessError) as exc:
+            running.say("The model could not be saved as a file (%s). Every checkpoint was kept." % exc)
+            log("job %d: its run's store stays as it was (%s)" % (running.id, exc))
+            return None
+        if done.get("skipped"):
+            running.say("No model file for this run: %s." % done["skipped"])
+        model = done.get("model")
+        if model:
+            running.say("Model saved: %s." % ", ".join("%s, %.1f MB" % (one["name"], one["size"] / 1e6) for one in model["files"]))
+        if done.get("dropped"):
+            running.say("%d earlier checkpoints removed; the last one is kept." % len(done["dropped"]))
+        return model
+
+    def _asked_to_finish(self, job_id: int, state: str) -> Dict[str, Any]:
+        """What the backend wants done with the store of a run that is over.
+        Asked again for a minute: a backend being deployed is back by then,
+        and without an answer the run has no model for good."""
+        for wait in (5.0, 15.0, 40.0, None):
+            try:
+                return self.backend.call("POST", "/api/jobs/%d/finish" % job_id, {"state": state}) or {}
+            except (Unreachable, Refusal) as exc:
+                if wait is None or (isinstance(exc, Refusal) and exc.status < 500):
+                    return {}
+                time.sleep(wait)
+        return {}
 
     def _cancelled(self, job_id: int, run_id: Optional[str]) -> bool:
         """Say the job is running; whether the backend wants it stopped."""
@@ -3283,16 +3386,17 @@ class Agent:
                 self.serving = running
                 log("job %d ended; still serving its run's rendezvous for the other nodes" % running.id)
             problem = self._unmount(running)
-            for output in running.outputs:
-                output.done = True
-            self.send_logs()
             state, message = self._end_of(running, code, problem)
             # Before the job is let go: a SIGTERM in between still says its end.
             self.ending = (running.id, state, message, running.run_id)
+            model = self._finish_store(running, state)
+            for output in running.outputs:
+                output.done = True
+            self.send_logs()
             self.current = None
             log("job %d %s (exit code %d)" % (running.id, "stopped" if running.stop_requested_at else state, code))
             try:
-                self._report_until_heard(running.id, state, message, running.run_id)
+                self._report_until_heard(running.id, state, message, running.run_id, model)
             except Refusal as exc:
                 # A backend that refuses the end (a 404, a 401) still gets the
                 # run's metrics below (GPU-530): raised, it skipped them, and
@@ -3478,7 +3582,8 @@ class Agent:
         for queue in (self.ship_python, self.ship_token, self.ship_failing):
             queue.pop(store, None)
 
-    def _report_until_heard(self, job_id: int, state: str, message: Optional[str], run_id: Optional[str]) -> None:
+    def _report_until_heard(self, job_id: int, state: str, message: Optional[str], run_id: Optional[str],
+                            model: Optional[Dict[str, Any]] = None) -> None:
         # The end of a job is the one report that must not be lost: without it
         # the backend shows a run as going forever.
         self.ending = (job_id, state, message, run_id)
@@ -3487,7 +3592,7 @@ class Agent:
             self.leave_by = time.monotonic() + ONCE_LEAVE_SECONDS
         while True:
             try:
-                self.report(job_id, state, message, run_id)
+                self.report(job_id, state, message, run_id, *([model] if model is not None else []))
                 self.ending = None
                 return
             except Unreachable:

@@ -288,7 +288,7 @@ def _ended(problem, code=0, stopped=False):
         push_caches=lambda _config: None, unmount=lambda: done.append("unmount") or problem, hurry=lambda: None,
     )
     agent.beat = lambda: None
-    agent._report_until_heard = lambda _id, state, message, _run: done.append((state, message))
+    agent._report_until_heard = lambda _id, state, message, _run, _model=None: done.append((state, message))
     agent.watch()
     return done
 
