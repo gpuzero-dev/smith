@@ -533,8 +533,60 @@ def test_the_set_is_installed_into_a_python_uv_marks_as_externally_managed(tmp_p
     monkeypatch.setattr(runtime.shutil, "which", lambda name: "/usr/local/bin/uv")
     assert runtime.install(str(manifest), python="/env/bin/python3.13")
     assert len(commands) == 1 and "--break-system-packages" in commands[0]
+    assert "--no-cache" in commands[0]
     # Without uv there is nothing to install with: that Python has no pip (GPU-619).
     monkeypatch.setattr(runtime.shutil, "which", lambda name: None)
     (tmp_path / ".smith-runtime").unlink(missing_ok=True)
     with pytest.raises(RuntimeError, match="uv"):
         runtime.install(str(manifest), python="/env/bin/python3.13")
+
+
+def test_staging_dir_prefers_dev_shm_when_enough_space(monkeypatch):
+    calls = []
+    monkeypatch.setattr(runtime.tempfile, "mkdtemp", lambda prefix, dir=None: calls.append((prefix, dir)) or "/tmp/x")
+    monkeypatch.setattr(runtime.os.path, "isdir", lambda p: p == "/dev/shm")
+    monkeypatch.setattr(runtime.os, "access", lambda p, mode: p == "/dev/shm")
+    monkeypatch.setattr(runtime.shutil, "disk_usage", lambda p: types.SimpleNamespace(free=runtime.SHM_MIN_FREE))
+    assert runtime._staging_dir() == "/tmp/x"
+    assert calls[-1] == ("smith-runtime-", "/dev/shm")
+
+    monkeypatch.setattr(runtime.shutil, "disk_usage", lambda p: types.SimpleNamespace(free=runtime.SHM_MIN_FREE - 1))
+    runtime._staging_dir()
+    assert calls[-1] == ("smith-runtime-", None)
+
+    monkeypatch.setattr(runtime.os.path, "isdir", lambda p: False)
+    runtime._staging_dir()
+    assert calls[-1] == ("smith-runtime-", None)
+
+
+def test_fetch_hashes_in_worker_pool_and_rejects_mismatch(tmp_path, monkeypatch):
+    payload = b"hello-wheel-bytes"
+    good_sha = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setattr(runtime, "_plan", lambda source: len(payload))
+
+    def fake_piece(source, path, first, last):
+        with open(path, "r+b") as out:
+            out.seek(first)
+            out.write(payload[first : last + 1])
+
+    monkeypatch.setattr(runtime, "_piece", fake_piece)
+
+    hash_threads = []
+    orig_hash = runtime._hash
+
+    def tracked_hash(path):
+        hash_threads.append(threading.current_thread().name)
+        return orig_hash(path)
+
+    monkeypatch.setattr(runtime, "_hash", tracked_hash)
+
+    out_dir = tmp_path / "out"
+    good_entry = {"name": "ok-1.0-py3-none-any.whl", "url": "https://example.com/ok.whl", "sha256": good_sha}
+    done = runtime.fetch({"version": 1, "files": [good_entry]}, str(out_dir))
+    assert done["files"] == 1
+    assert any(name.startswith("smith-runtime") for name in hash_threads)
+
+    bad_entry = {"name": "bad-1.0-py3-none-any.whl", "url": "https://example.com/bad.whl", "sha256": "0" * 64}
+    with pytest.raises(OSError, match="could not be fetched"):
+        runtime.fetch({"version": 1, "files": [bad_entry]}, str(out_dir))
+    assert not (out_dir / bad_entry["name"]).exists()

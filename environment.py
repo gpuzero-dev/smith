@@ -137,12 +137,17 @@ def _install(uv: str, python: str, versions: Dict[str, str], lock: Optional[str]
         cuda = gpu and re.fullmatch(r"cu[0-9]{3}", build)
         torch, index = (versions["torch"], CUDA_INDEX % build) if cuda else (version + "+cpu", CPU_INDEX)
         say("installing PyTorch %s" % torch)
-        _run(install + ["torch==" + torch, "--extra-index-url", index], "install PyTorch %s" % torch)
+        t_torch = time.monotonic()
+        _run(install + ["--no-cache", "torch==" + torch, "--extra-index-url", index], "install PyTorch %s" % torch)
+        say("PyTorch %s installed in %.1f s" % (torch, time.monotonic() - t_torch))
     say("installing Ravex %(ravex)s and Moonclip %(moonclip)s" % versions)
     # What Ravex reads the machine with: CPU and RAM, and the GPUs where there are.
     extra = [PSUTIL] + ([NVIDIA_ML_PY] if gpu else [])
+    t_libs = time.monotonic()
     _run(install + ["ravex==" + versions["ravex"], "moonclip==" + versions["moonclip"]] + extra,
          "install Ravex %(ravex)s and Moonclip %(moonclip)s" % versions)
+    say("Ravex %(ravex)s and Moonclip %(moonclip)s installed in %(elapsed).1f s" % {
+        **versions, "elapsed": time.monotonic() - t_libs})
 
 
 def ensure(
@@ -181,11 +186,26 @@ def ensure(
     shutil.rmtree(home, ignore_errors=True)
     os.makedirs(home)
     # A Python of its own, so what this template installs is nobody else's.
-    env = dict(os.environ, UV_PYTHON_INSTALL_DIR=os.path.join(home, "python"))
+    py_dir = os.path.join(home, "python")
+    env = dict(os.environ, UV_PYTHON_INSTALL_DIR=py_dir)
     say("making Python %s" % versions["python"])
-    _run([uv, "python", "install", versions["python"]], "install Python %s" % versions["python"], env)
+    t_py = time.monotonic()
+    reused = False
+    preinstalled = os.environ.get("SMITH_PREINSTALLED_PYTHONS")
+    if preinstalled and os.path.isdir(preinstalled):
+        prefix = "cpython-%s." % versions["python"]
+        matches = [name for name in os.listdir(preinstalled)
+                   if name.startswith(prefix) and os.path.isdir(os.path.join(preinstalled, name))]
+        if matches:
+            os.makedirs(py_dir, exist_ok=True)
+            for name in matches:
+                shutil.copytree(os.path.join(preinstalled, name), os.path.join(py_dir, name), symlinks=True)
+            reused = True
+    if not reused:
+        _run([uv, "python", "install", versions["python"]], "install Python %s" % versions["python"], env)
     python = _run([uv, "python", "find", "--managed-python", versions["python"]],
                   "find Python %s" % versions["python"], env).strip().splitlines()[-1]
+    say("Python %s ready in %.1f s" % (versions["python"], time.monotonic() - t_py))
     if not bare:
         _install(uv, python, versions, lock, runtime_script, signed, gpu)
     with open(marker, "w", encoding="utf-8") as handle:

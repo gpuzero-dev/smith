@@ -105,6 +105,12 @@ ENV CUDA_HOME=/usr/local/cuda-12.8     PATH="/usr/local/cuda-12.8/bin:${PATH}"
 # release at least two weeks old; Dependabot reads no pin in a RUN line.
 RUN pip install uv==0.13.8
 
+# Pre-install the default Python 3.12 so fresh nodes copy it locally instead
+# of downloading python-build-standalone on every cold start.
+RUN UV_PYTHON_INSTALL_DIR=/app/python uv python install 3.12 \
+    && chmod -R u=rwX,go=rX /app/python
+ENV SMITH_PREINSTALLED_PYTHONS=/app/python
+
 # The job runs as `job` and smith as root (GPU-530), as in Dockerfile: a
 # dependency of the job can then neither read smith's token and the
 # machine's keys under /proc nor write what the next job runs. The GPUs are

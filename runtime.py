@@ -120,6 +120,10 @@ AGENT = "smith-runtime/1"
 #: Where each wheel is in the backend's cache, by its file name.
 CACHE_PREFIX = "runtime/"
 
+#: Minimum free space in /dev/shm to stage downloaded wheels in RAM instead
+#: of writing ~3 GB to a potentially slow disk only to read and delete them.
+SHM_MIN_FREE = 6 * 1024 * 1024 * 1024
+
 
 def say(message: str) -> None:
     print("[runtime] " + message, flush=True)
@@ -413,6 +417,17 @@ def fetch(
                         for first in range(0, size, PIECE)
                     ]
             again = []
+
+            def _fail_or_retry(entry, sources, path, exc):
+                if os.path.exists(path):
+                    os.remove(path)
+                if len(sources) > 1:
+                    say("%s from %s failed (%s); trying %s" % (entry["name"], sources[0], exc, sources[1]))
+                    again.append((entry, sources[1:]))
+                else:
+                    raise OSError("%s could not be fetched: %s" % (entry["name"], exc)) from None
+
+            hashing = []
             for (entry, sources), _ in plans:
                 path = os.path.join(directory, entry["name"])
                 try:
@@ -420,19 +435,19 @@ def fetch(
                         if isinstance(future, BaseException):
                             raise future
                         future.result()
-                    if _hash(path) != entry["sha256"]:
+                    hashing.append((entry, sources, path, pool.submit(_hash, path)))
+                except (OSError, urllib.error.URLError, Unranged) as exc:
+                    _fail_or_retry(entry, sources, path, exc)
+
+            for entry, sources, path, digest_future in hashing:
+                try:
+                    if digest_future.result() != entry["sha256"]:
                         raise OSError("its sha256 is not the manifest's")
                     fetched += os.path.getsize(path)
                     origin[entry["name"]] = str(sources[0])
                     kinds[entry["name"]] = sources[0].kind
                 except (OSError, urllib.error.URLError, Unranged) as exc:
-                    if os.path.exists(path):
-                        os.remove(path)
-                    if len(sources) > 1:
-                        say("%s from %s failed (%s); trying %s" % (entry["name"], sources[0], exc, sources[1]))
-                        again.append((entry, sources[1:]))
-                    else:
-                        raise OSError("%s could not be fetched: %s" % (entry["name"], exc)) from None
+                    _fail_or_retry(entry, sources, path, exc)
             pending = again
     seconds = max(time.monotonic() - started, 1e-6)
     return {"files": len(wanted), "bytes": fetched, "seconds": seconds, "from": origin, "kinds": kinds}
@@ -463,6 +478,17 @@ def _marker(python: str) -> str:
     return os.path.join(purelib, ".smith-runtime")
 
 
+def _staging_dir(min_free: int = SHM_MIN_FREE) -> str:
+    shm = "/dev/shm"
+    if os.path.isdir(shm) and os.access(shm, os.W_OK):
+        try:
+            if shutil.disk_usage(shm).free >= min_free:
+                return tempfile.mkdtemp(prefix="smith-runtime-", dir=shm)
+        except OSError:
+            pass
+    return tempfile.mkdtemp(prefix="smith-runtime-")
+
+
 def install(
     manifest_path: str, mirror: Optional[str] = None, python: Optional[str] = None, signer: Optional[Signer] = None
 ) -> bool:
@@ -475,7 +501,7 @@ def install(
     if os.path.exists(marker) and open(marker, encoding="utf-8").read().strip() == wanted:
         say("set %s already installed" % wanted)
         return False
-    directory = tempfile.mkdtemp(prefix="smith-runtime-")
+    directory = _staging_dir()
     try:
         done = fetch(manifest, directory, mirror, signer)
         megabytes = done["bytes"] / 1e6
@@ -492,8 +518,11 @@ def install(
         # (environment.py); that Python has no pip of its own.
         if not uv:
             raise RuntimeError("uv is not on this machine; it installs PyTorch")
+        # The wheels live in a temporary directory deleted right after and the
+        # environment is already cached in _envs/<template>, so populating
+        # UV_CACHE_DIR only doubles disk I/O and disk usage (~7 GB twice).
         subprocess.run([uv, "pip", "install", "--python", python, "--break-system-packages",
-                        "--no-deps", "--no-index", *paths], check=True)
+                        "--no-cache", "--no-deps", "--no-index", *paths], check=True)
         say("installed in %.1f s" % (time.monotonic() - started))
     finally:
         shutil.rmtree(directory, ignore_errors=True)

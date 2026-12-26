@@ -76,7 +76,7 @@ class TestMakingIt:
         assert python == str(tmp_path / "py" / "python")
         assert ran[0] == ["uv", "python", "install", "3.12"]
         # The CPU build by name: plain torch==2.11.0 got PyPI's CUDA one.
-        assert "torch==2.11.0+cpu" in ran[2] and environment.CPU_INDEX in ran[2]
+        assert "torch==2.11.0+cpu" in ran[2] and environment.CPU_INDEX in ran[2] and "--no-cache" in ran[2]
         assert "ravex==0.19.0" in ran[3] and "moonclip==0.4.1" in ran[3] and environment.NVIDIA_ML_PY not in ran[3]
         # Pinned, as everything else in it is (GPU-530).
         assert environment.PSUTIL == "psutil==7.2.2" and environment.PSUTIL in ran[3]
@@ -93,6 +93,18 @@ class TestMakingIt:
         # Not the folder of the template with the libraries, which has them.
         assert environment.folder("", {"python": "3.12"}) != environment.folder("", TEMPLATE)
 
+    def test_reuses_preinstalled_python_without_downloading(self, monkeypatch, tmp_path):
+        ran = self._faked(monkeypatch, tmp_path)
+        pre = tmp_path / "preinstalled"
+        (pre / "cpython-3.12.10-linux-x86_64-gnu" / "bin").mkdir(parents=True)
+        (pre / "cpython-3.12.10-linux-x86_64-gnu" / "bin" / "python").write_text("", encoding="utf-8")
+        monkeypatch.setenv("SMITH_PREINSTALLED_PYTHONS", str(pre))
+        envs = tmp_path / "envs"
+        environment.ensure({"python": "3.12"}, str(envs))
+        assert [command[1:3] for command in ran] == [["python", "find"]]
+        copied = envs / "py3.12" / "python" / "cpython-3.12.10-linux-x86_64-gnu" / "bin" / "python"
+        assert copied.is_file()
+
     def test_with_the_images_lock_torch_comes_from_runtime_py(self, monkeypatch, tmp_path):
         ran = self._faked(monkeypatch, tmp_path)
         locks = tmp_path / "locks"
@@ -108,7 +120,7 @@ class TestMakingIt:
         # Any other build is not that lock's: from PyTorch's index, by name.
         ran.clear()
         environment.ensure({**TEMPLATE, "torch": "2.14.1+cu130"}, str(tmp_path / "envs"), str(locks), gpu=True)
-        assert "torch==2.14.1+cu130" in ran[2] and "https://download.pytorch.org/whl/cu130" in ran[2]
+        assert "torch==2.14.1+cu130" in ran[2] and "https://download.pytorch.org/whl/cu130" in ran[2] and "--no-cache" in ran[2]
         assert not any("--manifest" in command for command in ran)
 
     def test_a_python_the_image_has_no_lock_for_is_said(self, monkeypatch, tmp_path):

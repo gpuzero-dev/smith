@@ -389,6 +389,7 @@ CACHES = (
     ("triton", "TRITON_CACHE_DIR", "triton"),
     ("inductor", "TORCHINDUCTOR_CACHE_DIR", "triton"),
     ("tilelang", "TILELANG_CACHE_DIR", "tilelang"),
+    ("cuda", "CUDA_CACHE_PATH", "torch"),
 )
 
 #: The kernels a job compiled go back to its cache: one process for all of
@@ -506,33 +507,45 @@ except KeyboardInterrupt:
 #: and paid for as a GPU - and say so only in a warning nobody reads (GPU-188).
 #: The last line it prints is what is wrong, or what it found.
 _GPU_CHECK = r"""
-import sys
+import sys, time
 want = int(sys.argv[1])
+t0 = time.monotonic()
+print("stage: importing torch", flush=True)
 try:
     import torch
 except Exception as exc:
-    print("torch cannot be imported: %s" % exc)
+    print("torch cannot be imported: %s" % exc, flush=True)
     sys.exit(1)
+t_import = time.monotonic() - t0
+print("stage: torch imported in %.1fs; checking cuda" % t_import, flush=True)
 if not torch.cuda.is_available():
-    print("torch finds no usable CUDA device on this machine")
+    print("torch finds no usable CUDA device on this machine", flush=True)
     sys.exit(1)
 have = torch.cuda.device_count()
 if have < want:
-    print("torch sees %d GPU(s), and this machine is meant to have %d" % (have, want))
+    print("torch sees %d GPU(s), and this machine is meant to have %d" % (have, want), flush=True)
     sys.exit(1)
+t_cuda = time.monotonic() - t0 - t_import
 try:
     for index in range(want):
+        print("stage: testing GPU %d" % index, flush=True)
         x = torch.ones(1024, device="cuda:%d" % index)
         (x * 2).sum().item()
 except Exception as exc:
-    print("GPU %d does not compute: %s" % (index, exc))
+    print("GPU %d does not compute: %s" % (index, exc), flush=True)
     sys.exit(1)
-print("%d GPU(s): %s" % (want, ", ".join(torch.cuda.get_device_name(i) for i in range(want))))
+t_compute = time.monotonic() - t0 - t_import - t_cuda
+print("%d GPU(s): %s (import %.1fs, cuda %.1fs, compute %.1fs)" % (
+    want, ", ".join(torch.cuda.get_device_name(i) for i in range(want)),
+    t_import, t_cuda, t_compute), flush=True)
 """
 
 #: How long the check may take: loading torch and CUDA on a cold machine is
 #: tens of seconds, never minutes.
 GPU_CHECK_SECONDS = 180.0
+NVIDIA_SMI_CHECK_SECONDS = 30.0
+DISK_CHECK_MB = 32
+DISK_WARN_MB_S = 30.0
 
 
 #: What a job's code may be: a repository over HTTPS, a commit as a full SHA,
@@ -832,6 +845,73 @@ if bare:
     say("its script uses neither PyTorch nor Ravex: it runs without them")
     template = {"python": template["python"]}
 
+# Fail fast on broken GPU/driver nodes before downloading/installing ~7 GB of PyTorch.
+spec["gpu_checked"] += "-" + str(template.get("torch"))
+if spec["gpu_check"] and not bare and not os.path.isfile(spec["gpu_checked"]):
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        smi_since = time.monotonic()
+        smi_timeout = spec.get("nvidia_smi_seconds", 30.0)
+        try:
+            smi_done = subprocess.run(
+                [smi, "--query-gpu=name", "--format=csv,noheader"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                timeout=smi_timeout, **as_job)
+            if smi_done.returncode != 0:
+                smi_said = [line for line in (smi_done.stderr or smi_done.stdout or "").splitlines() if line.strip()]
+                smi_last = "nvidia-smi failed: %s" % (smi_said[-1] if smi_said else "exit code %d" % smi_done.returncode)
+                smi_ok = False
+            else:
+                gpus_found = [line.strip() for line in (smi_done.stdout or "").splitlines() if line.strip()]
+                if len(gpus_found) < spec["gpus"]:
+                    smi_last = "nvidia-smi sees %d GPU(s), and this machine is meant to have %d" % (len(gpus_found), spec["gpus"])
+                    smi_ok = False
+                else:
+                    smi_last, smi_ok = "", True
+        except subprocess.TimeoutExpired:
+            smi_last, smi_ok = "nvidia-smi did not finish in %d seconds" % smi_timeout, False
+        if not smi_ok:
+            with open(spec["fault_file"], "w", encoding="utf-8") as handle:
+                handle.write("the GPU check failed: %s" % smi_last)
+            say("the GPU check failed: %s" % smi_last)
+            sys.exit(3)
+        took("nvidia-smi sees %d GPU(s)" % len(gpus_found), smi_since)
+
+    disk_mb = int(spec.get("disk_check_mb") or 0)
+    if disk_mb > 0:
+        os.makedirs(spec["envs"], exist_ok=True)
+        disk_probe = os.path.join(spec["envs"], ".disk-check-%d" % os.getpid())
+        chunk = os.urandom(1024 * 1024)
+        t_disk = time.monotonic()
+        try:
+            t_w = time.monotonic()
+            with open(disk_probe, "wb") as handle:
+                for _ in range(disk_mb):
+                    handle.write(chunk)
+                handle.flush()
+                os.fsync(handle.fileno())
+            write_mb_s = disk_mb / max(time.monotonic() - t_w, 1e-6)
+            t_r = time.monotonic()
+            with open(disk_probe, "rb") as handle:
+                while handle.read(1024 * 1024):
+                    pass
+            read_mb_s = disk_mb / max(time.monotonic() - t_r, 1e-6)
+        finally:
+            if os.path.exists(disk_probe):
+                os.remove(disk_probe)
+        total_s = time.monotonic() - t_disk
+        say("disk check on %s: write %.1f MB/s, read %.1f MB/s (%.2f s)" % (
+            spec["envs"], write_mb_s, read_mb_s, total_s))
+        min_disk = float(spec.get("min_disk_mb_s") or 0.0)
+        if min_disk > 0 and write_mb_s < min_disk:
+            msg = "the disk check failed: write %.1f MB/s < %.1f MB/s" % (write_mb_s, min_disk)
+            with open(spec["fault_file"], "w", encoding="utf-8") as handle:
+                handle.write(msg)
+            say(msg)
+            sys.exit(3)
+        if write_mb_s < float(spec.get("disk_warn_mb_s") or 30.0):
+            say("WARNING: slow disk (%.1f MB/s write); PyTorch install and import may be slow" % write_mb_s)
+
 # The template's environment: made once per machine, said in the output.
 made = os.path.join(spec["envs"], ".made-%d.json" % os.getpid())
 command = [sys.executable, spec["environment_script"], "ensure", "--template", json.dumps(template),
@@ -857,7 +937,6 @@ took("libraries ready", began)
 # machine whose container cannot reach them would train on the CPU, slowly,
 # and be paid for as a GPU. Said in the fault file, which the agent reports.
 # Once per PyTorch: a driver that runs one CUDA may be too old for the next.
-spec["gpu_checked"] += "-" + str(template.get("torch"))
 if spec["gpu_check"] and not bare and not os.path.isfile(spec["gpu_checked"]):
     since = time.monotonic()
     try:
@@ -868,8 +947,14 @@ if spec["gpu_check"] and not bare and not os.path.isfile(spec["gpu_checked"]):
         said = [line for line in (done.stdout or "").splitlines() if line.strip()] or [
             line for line in (done.stderr or "").splitlines() if line.strip()]
         last, ok = (said[-1] if said else "no answer"), done.returncode == 0
-    except subprocess.TimeoutExpired:
-        last, ok = "it did not finish in %d seconds" % spec["gpu_check_seconds"], False
+    except subprocess.TimeoutExpired as exc:
+        out_raw = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err_raw = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        lines = [line.strip() for line in (out_raw + "\n" + err_raw).splitlines() if line.strip()]
+        stuck = lines[-1] if lines else ""
+        last = ("it did not finish in %d seconds (stuck at: %s)" % (spec["gpu_check_seconds"], stuck)) if stuck else (
+            "it did not finish in %d seconds" % spec["gpu_check_seconds"])
+        ok = False
     if not ok:
         with open(spec["fault_file"], "w", encoding="utf-8") as handle:
             handle.write("the GPU check failed: %s" % last)
@@ -989,7 +1074,7 @@ if spec["inputs"]:
 # repository installed in its environment is a key of its own.
 # Only on a GPU: what they are compiled for.
 if spec["gpu"]:
-    cache("pull", python, ("triton", "inductor", "tilelang"))
+    cache("pull", python, ("triton", "inductor", "tilelang", "cuda"))
 
 if spec["gpus"] > 1:
     command = [python, "-m", "torch.distributed.run", "--standalone", "--nproc_per_node", str(spec["gpus"]),
@@ -2457,6 +2542,10 @@ class Running:
                 "gpu_check": config.check_gpus,
                 "gpu_check_script": _GPU_CHECK,
                 "gpu_check_seconds": GPU_CHECK_SECONDS,
+                "nvidia_smi_seconds": NVIDIA_SMI_CHECK_SECONDS,
+                "disk_check_mb": DISK_CHECK_MB,
+                "disk_warn_mb_s": DISK_WARN_MB_S,
+                "min_disk_mb_s": float(os.environ.get("SMITH_MIN_DISK_MB_S") or 0.0),
                 "gpu_checked": os.path.join(config.runs, "_logs", ".gpus-checked-" + boot_id()),
                 "fault_file": self.fault_path,
                 "ready": self.ready_path,
