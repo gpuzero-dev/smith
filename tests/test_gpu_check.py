@@ -221,3 +221,53 @@ def test_caches_includes_cuda_cache_path():
 def test_prepare_parallelizes_cache_pulls():
     assert "concurrent.futures.ThreadPoolExecutor(max_workers=len(entries))" in smith._PREPARE
     assert "SMITH_SKIP_UV_CACHE" in smith._PREPARE
+
+
+def test_hand_over_preserves_jobs_cache_and_removes_old_job_dir(tmp_path, monkeypatch):
+    import types
+
+    runs = tmp_path / "runs"
+    old_job = runs / "_jobs" / "1" / "home"
+    old_job.mkdir(parents=True)
+    cached = runs / "_jobs" / "cache" / "triton" / "k1"
+    cached.parent.mkdir(parents=True)
+    cached.write_text("kernel", encoding="utf-8")
+
+    monkeypatch.setattr(smith, "kill_user", lambda identity: None)
+    monkeypatch.setattr(smith.os, "lchown", lambda path, uid, gid: None, raising=False)
+
+    running = types.SimpleNamespace(
+        identity=(10001, 10001),
+        job_dir=str(runs / "_jobs" / "2"),
+        cache_root=str(runs / "_jobs" / "cache"),
+        wheels=str(runs / "_jobs" / "cache" / "wheels"),
+        caches=[("triton", str(runs / "_jobs" / "cache" / "triton"), "triton")],
+    )
+    cfg = types.SimpleNamespace(runs=str(runs))
+    store = str(runs / "run-001")
+
+    smith.Running._hand_over(running, cfg, store)
+    assert not (runs / "_jobs" / "1").exists()
+    assert cached.is_file()
+
+    monkeypatch.setenv("SMITH_WIPE_CACHE", "1")
+    smith.Running._hand_over(running, cfg, store)
+    assert not cached.exists()
+
+
+def test_cache_transfers_and_parallel_sign_reads(monkeypatch):
+    import cache as _cache
+
+    assert _cache.TRANSFERS == 32
+    monkeypatch.setattr(_cache, "SIGN_AT_ONCE", 2)
+    store = _cache.SignedStore("https://example.com/sign", "tok")
+    monkeypatch.setattr(
+        store,
+        "_ask",
+        lambda op, path, size=None, paths=None: {
+            "urls": {p: "https://bucket.example.com/" + p for p in paths},
+            "expires": 600,
+        },
+    )
+    store.sign_reads("triton/abc/files/", ["a", "b", "c", "d", "e"])
+    assert len(store._signed) == 5

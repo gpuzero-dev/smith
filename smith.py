@@ -2656,9 +2656,25 @@ class Running:
         job's is left running first, so none of it can be holding a path
         that is about to change hands."""
         kill_user(self.identity)
-        # Every job's, kernels included: their pushes are over, since no job
-        # is taken while one goes on (``Agent.takes_jobs``).
-        shutil.rmtree(os.path.join(config.runs, "_jobs"), ignore_errors=True)
+        # Remove previous job_dir folders (_jobs/<id>), while keeping _jobs/cache
+        # across jobs on the same node so incremental `cache.py pull` skips
+        # thousands of already-downloaded kernel files (set SMITH_WIPE_CACHE=1
+        # to wipe caches between jobs).
+        jobs_root = os.path.join(config.runs, "_jobs")
+        if os.environ.get("SMITH_WIPE_CACHE", "").lower() in ("1", "true", "yes"):
+            shutil.rmtree(jobs_root, ignore_errors=True)
+        elif os.path.isdir(jobs_root):
+            for entry in os.listdir(jobs_root):
+                if entry == "cache":
+                    continue
+                target = os.path.join(jobs_root, entry)
+                if os.path.isdir(target) and not os.path.islink(target):
+                    shutil.rmtree(target, ignore_errors=True)
+                else:
+                    try:
+                        os.unlink(target)
+                    except OSError:
+                        pass
         for path in [os.path.join(self.job_dir, name) for name in ("home", "tmp")] + [self.wheels] + [entry[1] for entry in self.caches]:
             os.makedirs(path, exist_ok=True)
         relative = os.path.relpath(store, config.runs).split(os.sep)
@@ -2668,10 +2684,13 @@ class Running:
             raise RuntimeError("%r is not a run's store under this agent's runs" % store)
         os.makedirs(store, exist_ok=True)
         # The whole run, a resumed one as it was written before included.
+        uid, gid = self.identity
         for top in (self.job_dir, self.cache_root, os.path.join(config.runs, relative[0])):
             for folder, dirs, files in os.walk(top):
                 for path in [folder] + [os.path.join(folder, name) for name in dirs + files]:
-                    os.lchown(path, *self.identity)
+                    info = os.lstat(path)
+                    if info.st_uid != uid or info.st_gid != gid:
+                        os.lchown(path, uid, gid)
 
     @staticmethod
     def _checked_template(job: Dict[str, Any], config: Config) -> Dict[str, str]:

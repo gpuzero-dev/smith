@@ -350,9 +350,20 @@ class SignedStore:
     def sign_reads(self, prefix: str, paths: List[str]) -> None:
         """Sign the reads of ``paths``, all under ``prefix``, :data:`SIGN_AT_ONCE`
         to a request, for the :meth:`get` of each that follows (GPU-421)."""
-        for start in range(0, len(paths), SIGN_AT_ONCE):
-            batch = paths[start:start + SIGN_AT_ONCE]
-            answer = self._ask("get_many", prefix, paths=batch)
+        batches = [paths[start:start + SIGN_AT_ONCE] for start in range(0, len(paths), SIGN_AT_ONCE)]
+        if not batches:
+            return
+
+        def _sign_batch(batch: List[str]) -> Tuple[List[str], Dict[str, object]]:
+            return batch, self._ask("get_many", prefix, paths=batch)
+
+        if len(batches) == 1:
+            results = [_sign_batch(batches[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(batches)), thread_name_prefix="smith-sign") as pool:
+                results = list(pool.map(_sign_batch, batches))
+
+        for batch, answer in results:
             urls, expires = answer.get("urls"), answer.get("expires")
             if not isinstance(urls, dict) or set(urls) != set(batch) or not all(
                 isinstance(url, str) and url.startswith(("https://", "http://")) for url in urls.values()
@@ -512,7 +523,7 @@ def _inside(directory: str, relative: str) -> Optional[str]:
 #: a round trip or two - a signature, then the bucket: 517 files took four
 #: minutes on a node, longer than the compilation they saved (GPU-181). The
 #: stores release the GIL while they wait, so threads are enough.
-TRANSFERS = 16
+TRANSFERS = 32
 
 _T = TypeVar("_T")
 
